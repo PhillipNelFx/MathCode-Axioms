@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1b1b1b">
+<title>Mission Lab — Flight Operations · IAPFE v5</title>
+<style>
+:root{color-scheme:dark;--glass:rgba(18,29,43,.80);--line:rgba(190,215,240,.20);--txt:#eef5ff;--mut:#a9bacd;--blue:#78b8ff;--green:#8ee3bd;--orange:#ffb56b;--red:#ff8a8a}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:var(--txt);font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;touch-action:manipulation}
+#app{height:100%;width:100%;display:flex;align-items:center;justify-content:center;background:#000}
+#stage{position:relative;width:100vw;aspect-ratio:16/9;max-height:100dvh;background:#111;overflow:hidden;isolation:isolate}
+canvas{display:block;width:100%;height:100%;background:#111;touch-action:none}
+.glass{background:var(--glass);border:1px solid var(--line);border-radius:10px;box-shadow:0 4px 18px #0006;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#topbar{position:absolute;inset:8px 10px auto 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;pointer-events:none}
+.group{display:flex;gap:6px;pointer-events:auto}
+button,select{border:1px solid var(--line);border-radius:8px;background:rgba(28,44,62,.92);color:var(--txt);font:600 12px system-ui;padding:7px 10px;min-height:30px;cursor:pointer}
+button:active{transform:scale(.97);background:#345777}
+button.active{background:#38658b;border-color:#82bfff}
+button:disabled{opacity:.4}
+#telemetry{position:absolute;top:48px;left:50%;transform:translateX(-50%);display:flex;gap:8px;flex-wrap:wrap;justify-content:center;max-width:94vw;padding:6px 12px;pointer-events:none;white-space:nowrap;font:10px/1.3 ui-monospace,monospace;color:#b9c9da}
+.metric{text-align:center;min-width:40px}.metric b{display:block;color:#fff;font-size:11px;font-weight:700;margin-top:1px}
+#camera{position:absolute;top:48px;left:10px;display:flex;gap:4px}
+#camera button{padding:6px 9px;font-size:11px;min-height:28px}
+#zoom{position:absolute;right:10px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:6px}
+#zoom button{min-width:32px;height:32px;padding:0;font-size:15px}
+#brain{position:absolute;left:10px;top:88px;max-width:225px;padding:8px 10px;font:11px/1.45 ui-monospace,monospace;color:#d9e9f7;pointer-events:none}
+#brain b{color:#8ee3bd}
+#brain .fail{color:var(--red)}
+#health{position:absolute;right:10px;top:88px;padding:7px 9px;display:flex;gap:4px;align-items:center;pointer-events:none;font:10px ui-monospace,monospace}
+.dot{width:9px;height:9px;border-radius:50%;background:#2fbf71}
+.dot.bad{background:#ff5a5a;box-shadow:0 0 6px #ff5a5a}
+#bottom{position:absolute;left:10px;right:10px;bottom:10px;display:flex;align-items:flex-end;justify-content:space-between;gap:10px;pointer-events:none}
+#bottom>*{pointer-events:auto}
+#fuel{width:142px;padding:8px 10px;font:10px ui-monospace,monospace}
+.fuelrow{display:flex;justify-content:space-between;gap:6px;margin:2px 0;color:#d8e7f5}
+.bar{height:5px;border-radius:4px;background:#26394b;overflow:hidden;margin-top:2px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#78d5bd,#a8edcf)}
+#flight{display:flex;align-items:center;gap:8px}
+#speedbox{min-width:88px;text-align:center;padding:7px 10px}
+#speedbox b{display:block;font:700 12px ui-monospace,monospace;margin-top:2px}
+#throttle{width:72px;height:72px;border:2px solid #b9d8f3;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(19,38,56,.85);font-size:8px;letter-spacing:.08em}
+#throttle b{font-size:15px}
+#actions{display:flex;gap:6px}
+#actions button{font-size:11px}
+#status{position:absolute;left:50%;top:96px;transform:translateX(-50%);padding:5px 10px;font:11px ui-monospace,monospace;color:#d9e9f7;white-space:nowrap;pointer-events:none}
+#targetBadge{position:absolute;left:10px;top:144px;padding:5px 8px;font:11px ui-monospace,monospace;color:#ffe9c9;pointer-events:none}
+#drawer{position:absolute;inset:0;background:#0a0f16;z-index:5;display:none;overflow:auto;padding:14px}
+#drawer.open{display:block}
+#drawerHead{display:flex;justify-content:space-between;align-items:center;gap:8px;position:sticky;top:-14px;background:#080d15;padding:10px 0;z-index:2}
+#drawer p{color:var(--mut);font-size:12px;line-height:1.55}
+#drawer textarea{display:block;width:100%;height:28vh;resize:vertical;background:#0b121c;color:#dcecff;border:1px solid var(--line);border-radius:8px;padding:10px;font:11px/1.5 ui-monospace,monospace;white-space:pre;tab-size:2}
+#drawer .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+#drawer label{font-size:12px;color:var(--mut);display:flex;flex-direction:column;gap:5px;flex:1 1 150px}
+#drawer input[type=range]{width:100%;height:22px}
+#drawer button{padding:9px 12px}
+#log{color:#ff9d9d;font:11px ui-monospace,monospace;white-space:pre-wrap}
+#results{font-size:12px;color:var(--green);margin:8px 0}
+.seg{display:flex;gap:6px}.seg button{flex:1}
+.callout{background:rgba(120,184,255,.10);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:12px;color:#d9e9f7;line-height:1.55}
+.callout b{color:#fff}
+.section{margin:12px 0 6px;font:700 12px system-ui;color:#fff;letter-spacing:.04em}
+@media(max-aspect-ratio:1/1){#stage{width:100vw;max-height:none}#telemetry{gap:6px;padding:5px 8px}.metric{min-width:30px}#camera{top:46px}#bottom{bottom:8px;left:8px;right:8px}#fuel{width:88px;font-size:9px}#throttle{width:56px;height:56px}#speedbox{min-width:70px;padding:5px}#actions button{padding:6px 7px;font-size:10px}#brain{max-width:185px;top:84px}#health{top:84px}#status{top:92px}#targetBadge{top:136px}}
+@media(min-aspect-ratio:16/9){#stage{width:min(100vw,177.78dvh)}}
+</style>
+</head>
+<body>
+<div id="app"><main id="stage">
+<canvas id="cv" aria-label="Rocket flight simulation"></canvas>
+<div id="topbar">
+  <div class="group"><button id="mapBtn">◎ Map</button><button id="scriptBtn">⚙ Control</button></div>
+  <div class="group"><button id="targetBtn" title="Landing target — set before launch">🚢 Ship · 789 km</button><button id="pauseBtn">Ⅱ</button><button id="launchBtn" class="active">▶</button></div>
+</div>
+<div id="telemetry" class="glass">
+  <div class="metric">ALT<b id="mAlt">0 km</b></div><div class="metric">SPEED<b id="mSpeed">0 m/s</b></div><div class="metric">T/W<b id="mTw">0.00</b></div><div class="metric">Q<b id="mQ">0 kPa</b></div><div class="metric">MACH<b id="mMach">0.0</b></div><div class="metric">HEAT<b id="mHeat">0</b></div><div class="metric">TO TARGET<b id="mDist">—</b></div><div class="metric">T+<b id="mTime">0.0 s</b></div>
+</div>
+<div id="brain" class="glass">🧠 <b>IAPFE BRAIN</b><div id="brainText">Nominal — monitoring</div></div>
+<div id="health" class="glass"><span>ENGINES</span><span id="engDots"></span><span id="engLabel">9/9</span></div>
+<div id="camera" class="group"><button data-view="0" class="active">Mission</button><button data-view="1">Booster</button><button data-view="2">Stage 2</button></div>
+<div id="status" class="glass">READY · PAD</div>
+<div id="summaryCard" class="glass" style="display:none;position:absolute;left:50%;bottom:96px;transform:translateX(-50%);padding:10px 12px;min-width:280px;max-width:92vw;text-align:center;z-index:4;box-shadow:0 8px 24px #000a"><div id="summaryTitle" style="font:700 16px system-ui">RESULT</div><div id="summaryBody" style="font:12px/1.6 ui-monospace,monospace;color:#d9e9f7;margin:8px 0"></div><div style="display:flex;gap:8px;justify-content:center"><button id="summaryRetry">↺ Fly again</button><button id="summaryClose">✕ Close</button></div></div>
+<div id="targetBadge" class="glass">TARGET: DRONE SHIP · AIR-BRAKE + LANDING BURN</div>
+<div id="zoom" class="group"><button id="zin">+</button><button id="zout">−</button><button id="zreset" title="Zoom presets">⌂</button><button id="curveBtn" title="Planet curvature">◠10</button></div>
+<div id="bottom">
+  <div id="fuel" class="glass">
+    <div style="color:#eaf5ff;margin-bottom:3px">Liquid fuel</div>
+    <div class="fuelrow"><span>Booster</span><b id="bFuel">100%</b></div><div class="bar"><i id="bBar" style="width:100%"></i></div>
+    <div class="fuelrow"><span>Stage 2</span><b id="sFuel">100%</b></div><div class="bar"><i id="sBar" style="width:100%"></i></div>
+  </div>
+  <div id="flight">
+    <div id="speedbox" class="glass">VELOCITY<b id="vel">0.0 m/s</b></div>
+    <div id="throttle" class="glass">THROTTLE<b id="thr">0%</b></div>
+    <div id="actions"><button id="igniteBtn">IGNITION</button><button id="sepBtn">STAGE</button><button id="legsBtn">LEGS</button></div>
+  </div>
+  <div class="group"><button id="timeBtn">5×</button><button id="moreBtn">⋯</button></div>
+</div>
+<div id="drawer">
+ <div id="drawerHead"><strong>MISSION CONTROL · ENGINEERING</strong><button id="closeDrawer">✕</button></div>
+ <p>Flight scripts execute at the simulation timestep. Camera controls never modify vehicle state. Save/load stores mission state and editable scripts. Camera: pinch or mouse-wheel to zoom, ⌂ cycles zoom presets (craft, 1.5 km, 15 km, 200 km, 1,000 km, whole planet), ◠ switches curvature between SFS-style (×10) and true scale (×1).</p>
+ <div class="callout"><b>IAPFE v5 — Predictive guidance in a consistent rotating frame.</b><br>The launch pad, the air and the vehicle now all co-rotate with the planet (ω = 2π / 86164 s), so ground-relative speed and touchdown speed are measured correctly. The booster brain integrates its own copy of the physics every step to predict where it will land, then decides MECO, boostback cut-off, fin deflection, air-brake angle of attack and landing-burn start from that prediction. Terminal descent uses E-guidance (position and velocity targeting). Ship = downrange to 789 km. RTLS = boostback to LZ-1, 150 m from the pad.</div>
+ <div class="section">INTELLIGENCE & REALISM</div>
+ <div class="row"><label><span>Engine failure (random)</span><input id="failToggle" type="checkbox" checked></label><label><span>Entry burn (experimental)</span><input id="entryToggle" type="checkbox"></label><label><span>Intelligence (replan)</span><input id="intelToggle" type="checkbox" checked></label></div>
+ <p>Engine failure: ~12% of flights, one centre engine fails at a random time. The brain detects the thrust drop, extends the ascent burn, and if the landing engine is out it lands on three engines. If landing becomes impossible it diverts to the ocean to protect the ship / pad.</p>
+ <div class="row"><button id="saveBtn">⇩ Save mission</button><button id="loadBtn">⇧ Load mission</button></div>
+ <div class="row seg"><button id="targetShip" class="active">🚢 Drone Ship · 789 km</button><button id="targetRTLS">⌖ Launch Site · RTLS + Boostback</button></div>
+ <div class="row"><button id="scriptB" class="active">Booster script</button><button id="scriptS">Stage 2 script</button><button id="resetScripts">Reset scripts</button></div>
+ <textarea id="c0" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
+ <textarea id="c1" spellcheck="false" autocapitalize="off" autocorrect="off" hidden></textarea>
+ <div class="row">
+  <label>Wind (m/s) <b id="wv">0</b><input id="w" type="range" min="-30" max="30" value="0"></label>
+  <label>Air density × <b id="dv">1.00</b><input id="d" type="range" min=".8" max="1.2" step=".01" value="1"></label>
+  <label>Time scale<select id="spd"><option value="1">1×</option><option value="5" selected>5×</option><option value="20">20×</option><option value="60">60×</option></select></label>
+  <label><span>Gusts (random phase each flight)</span><input id="g" type="checkbox"></label>
+ </div>
+ <div class="row"><button id="batchBtn">Run 10 random-day tests</button><button id="resetBtn">Reset mission</button></div>
+ <div id="results"></div><div id="log"></div>
+ <details><summary>Flight model and script API</summary><p>SI units. Earth-centred two-dimensional inertial position, sidereal planet rotation ω = 2π / 86164 rad/s. The pad, the surface targets and the atmosphere rotate with the planet: air velocity = wind + ω·r, and the vehicle starts on the pad with the pad's inertial velocity. Inverse-square gravity, exponential atmosphere, wind-relative drag with angle of attack, pressure-dependent thrust and Isp, 2× substepped integration at 0.05 s. Booster TWR capped at 3.7.</p><p>Sensors: t, alt, vx (inertial horizontal speed), vg (ground-relative horizontal speed = vx − ω·r), vy, x (ground arc to target), tilt, fuel, mass, q, rho, wind, w0, thrustMax, g, omega, apo, peri, R, sep, engines, mach, heat, gLoad, engFail. Controls: throttle, pitch, fins, legs, engines, separate. Landing test: within 20 m of the target, legs out, vertical speed under 6 m/s, ground-relative horizontal speed under 3 m/s, tilt under 6°.</p></details>
+</div>
+</main></div>
+<script>
+/* ===================== FLIGHT PHYSICS CORE · IAPFE v5 ===================== */
+const MU=3.986e14,R=6371000,DT=0.05,SHIP=789000,LZ=150,PAY=5000,B0=410000,S0=92000;
+const OMEGA=(2*Math.PI)/86164,MAX_TWR=3.7;
+/* Seeded randomness for reproducible batch tests (normal flights still use Math.random) */
+let RNG=Math.random;const BATCH_N=10;
+const seeded=a=>()=>{a=(a+0x6D2B79F5)|0;let t=Math.imul(a^(a>>>15),1|a);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296};
+let landingMode='ship', TARGET=SHIP;
+const targetArcAt=t=>TARGET + OMEGA*R*t;
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1],cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+function windAt(h,t,E,ph){
+  const base=E.w*(.35+1.1*Math.exp(-(((h-11000)/6000)**2)));
+  const dec=Math.exp(-Math.max(0,h-30000)/20000);
+  if(!E.gust)return base*dec;
+  const p=ph||[0,1,0,2];
+  const gust=0.3*Math.sin(t*.9+p[0])*Math.sin(t*.23+p[1]);
+  const turb=0.18*Math.sin(t*1.7+p[2])*Math.sin(t*.31+p[3]);
+  return base*(1+gust+turb)*dec;
+}
+const veh=o=>Object.assign({ctl:{throttle:0,pitch:0,fins:0,legs:false,engines:9,separate:false},thr:0,trail:[],done:null,legs:false,err:"",psi:0,v:[0,0],r:[R,0],mem:{},s:null,cnt:0,gLoad:0},o);
+function mkM(){
+  const ph=[0,1,2,3].map(()=>RNG()*6.2832);
+  return{
+    t:0,sep:false,sepT:0,lock:0,over:false,gustPh:ph,
+    brain:['Nominal — monitoring'],failPlanned:false,fail:null,
+    // launch pad rotates with the planet: the vehicle starts co-rotating (v = OMEGA*R east)
+    B:veh({n:"Booster",fuel:B0,dry:25600,Tsl:845e3,Tvac:914e3,Is:282,Iv:311,rate:20,up:false,v:[0,OMEGA*R]}),
+    S:veh({n:"Stage 2",fuel:S0,dry:4000,Tsl:700e3,Tvac:934e3,Is:300,Iv:348,rate:8,live:false})
+  };
+}
+const axisOf=V=>{
+  const r=Math.hypot(V.r[0],V.r[1])||1,u=[V.r[0]/r,V.r[1]/r],e=[-u[1],u[0]];
+  const c=Math.cos(V.psi),sn=Math.sin(V.psi);
+  return[u[0]*c+e[0]*sn,u[1]*c+e[1]*sn];
+};
+function stepV(M,V,E,fn){
+  const isB=V===M.B;
+  if(E.engineFail && !M.failPlanned){
+    M.failPlanned=true;
+    if(RNG()<0.12)M.fail={tFail:25+RNG()*360,done:false};
+  }
+  if(M.fail && !M.fail.done && M.t>=M.fail.tFail && isB && !V.engFail){
+    V.engFail=true; M.fail.done=true;
+    const msg='ENGINE 0 FAILED at T+'+M.t.toFixed(1)+'s — REPLANNING';
+    M.brain=[msg,'Thrust down — extending burns, watching fuel']; V.brainMsg=msg;
+  }
+  const r=Math.hypot(V.r[0],V.r[1])||R,up=[V.r[0]/r,V.r[1]/r],ea=[-up[1],up[0]],alt=r-R;
+  const vh=dot(V.v,up),vt=dot(V.v,ea);
+  const pr=Math.exp(-Math.max(alt,0)/8500),rho=1.225*pr*E.dens,w=windAt(alt,M.t,E,M.gustPh);
+  // the air co-rotates with the planet: air velocity = wind + OMEGA*r (east)
+  const air=w+OMEGA*r;
+  const rv=[V.v[0]-air*ea[0],V.v[1]-air*ea[1]],sp=Math.hypot(rv[0],rv[1])||1e-6,u=[rv[0]/sp,rv[1]/sp],q=.5*rho*sp*sp;
+  const c=V.ctl,eng=isB?(c.engines>=9?9:c.engines>=3?3:1):1;
+  const engHealth=(isB&&V.engFail)?(eng>=9?8/9:eng>=3?2/3:0):1;
+  const m=V.dry+V.fuel+(isB?(M.sep?0:M.S.dry+M.S.fuel+PAY):PAY);
+  const Tp=V.Tvac-(V.Tvac-V.Tsl)*pr,phi=Math.atan2(V.r[1],V.r[0]),g=MU/(r*r);
+  const thrustMax=eng*Tp*engHealth;
+  const rotTargetArc=targetArcAt(M.t);
+  const temp=alt<11000?288.15-6.5*alt/1000:alt<20000?216.65:alt<32000?216.65+(alt-20000)*0.001:228.65+(alt-32000)*0.0028;
+  const aSound=Math.sqrt(1.4*287*Math.max(temp,180)),mach=sp/aSound,heat=rho*sp*sp*sp,heatRate=1.83*Math.sqrt(rho)*Math.pow(sp/1000,3);
+  const ax0=axisOf(V),alpha=Math.acos(cl(dot(ax0,u),-1,1))*57.2958;
+  const eps=(vh*vh+vt*vt)/2-MU/r,hh=r*vt;
+  let apo=1e9,peri=-R;
+  if(eps<0){const a=-MU/(2*eps),e=Math.sqrt(Math.max(0,1+2*eps*hh*hh/(MU*MU)));apo=a*(1+e)-R;peri=a*(1-e)-R}
+  const s={
+    t:M.t,alt,vx:vt,vy:vh,speed:Math.hypot(vt,vh),
+    vg:vt-OMEGA*r,                                   // ground-relative horizontal speed
+    x:isB?(phi*R-rotTargetArc):(phi*R),tilt:V.psi*57.2958,
+    fuel:V.fuel,mass:m,rho,q,wind:w,w0:E.w,gust:!!E.gust,dens:E.dens,
+    thrustMax,g,omega:OMEGA,rotSpeed:OMEGA*R,maxTwr:isB?MAX_TWR:99,
+    apo,peri,R,sep:M.sep,sinceSep:M.sep?M.t-M.sepT:0,
+    engines:eng,target:rotTargetArc,targetBase:TARGET,targetName:landingMode==='rtls'?'LZ-1':'Ship',
+    mach,heat,heatRate,alpha,engHealth,engFail:!!V.engFail,gLoad:V.gLoad,
+    entryEnabled:!!E.entryBurn,intel:!!E.intel,brain:M.brain[0]||''
+  };
+  V.s=s;
+  try{fn(s,c,V.mem)}catch(e){V.err=String(e.message||e)}
+  if(V.mem.brainMsg && V.mem.brainMsg!==V.brainMsg){
+    V.brainMsg=V.mem.brainMsg;
+    M.brain=[V.mem.brainMsg].concat(M.brain).slice(0,3);
+  }
+  const tg=cl(+c.pitch||0,-180,180)*Math.PI/180;
+  const rate=(isB&&!M.sep?6:V.rate)*Math.PI/180*DT,P2=2*Math.PI;
+  const delta=((((tg-V.psi+Math.PI)%P2)+P2)%P2)-Math.PI;
+  V.psi+=cl(delta,-rate,rate);
+  V.psi=(((V.psi+Math.PI)%P2)+P2)%P2-Math.PI;
+  if(c.legs)V.legs=true;
+  let thr=+c.throttle||0;
+  if(!isB&&M.t<M.lock)thr=0;
+  if(thr<=.02||V.fuel<=0){
+    thr=0;
+  } else {
+    thr=cl(thr,.4,1);
+    if(isB && thrustMax>1){
+      const capThr=(MAX_TWR*m*g)/thrustMax;
+      thr=capThr<.4 ? cl(thr,0,capThr) : Math.min(thr,capThr);
+    }
+  }
+  V.thr=thr;
+  const SUB=2,h=DT/SUB;
+  for(let sub=0;sub<SUB;sub++){
+    const rr=Math.hypot(V.r[0],V.r[1])||R,up2=[V.r[0]/rr,V.r[1]/rr],ea2=[-up2[1],up2[0]],alt2=rr-R;
+    const pr2=Math.exp(-Math.max(alt2,0)/8500),rho2=1.225*pr2*E.dens,w2=windAt(alt2,M.t+sub*h,E,M.gustPh)+OMEGA*rr;
+    const rv2=[V.v[0]-w2*ea2[0],V.v[1]-w2*ea2[1]],sp2=Math.hypot(rv2[0],rv2[1])||1e-6,u2=[rv2[0]/sp2,rv2[1]/sp2],q2=.5*rho2*sp2*sp2;
+    const m2=V.dry+V.fuel+(isB?(M.sep?0:M.S.dry+M.S.fuel+PAY):PAY);
+    const Tp2=V.Tvac-(V.Tvac-V.Tsl)*pr2,Isp2=V.Iv-(V.Iv-V.Is)*pr2,T2=thr*eng*Tp2*engHealth;
+    const ax2=axisOf(V),c22=dot(ax2,u2)**2;
+    const D2=q2*(6.5*c22+200*(1-c22));
+    let n2=[-u2[1],u2[0]];
+    if(dot(n2,ea2)<0)n2=[-n2[0],-n2[1]];
+    const F2=(isB&&M.sep?cl(+c.fins||0,-1,1):0)*q2*5,k2=(MU/(rr*rr))/rr;
+    V.v[0]+=((T2*ax2[0]-D2*u2[0]+F2*n2[0])/m2-k2*V.r[0])*h;
+    V.v[1]+=((T2*ax2[1]-D2*u2[1]+F2*n2[1])/m2-k2*V.r[1])*h;
+    V.r[0]+=V.v[0]*h;V.r[1]+=V.v[1]*h;
+    V.fuel=Math.max(0,V.fuel-T2/(Isp2*9.81)*h);
+    V.gLoad=(T2/m2)/9.81;
+  }
+  const a2=Math.hypot(V.r[0],V.r[1])-R;
+  const endArc=targetArcAt(M.t+DT);
+  if(++V.cnt%20===0)V.trail.push([V.r[0],V.r[1],Math.atan2(V.r[1],V.r[0])*R-endArc,a2]);
+  if(isB&&!V.up){
+    if(a2>2)V.up=true;
+    else if(a2<=0){
+      // still on the rotating pad: stay co-rotating with the ground
+      const th=OMEGA*(M.t+DT);
+      V.r=[R*Math.cos(th),R*Math.sin(th)];V.v=[-OMEGA*R*Math.sin(th),OMEGA*R*Math.cos(th)];
+    }
+  } else if(a2<=0&&!V.done){
+    const ph=Math.atan2(V.r[1],V.r[0]),xx=Math.abs(ph*R-endArc),us=[V.r[0]/(a2+R),V.r[1]/(a2+R)];
+    const vv=-dot(V.v,us),h2=Math.abs(dot(V.v,[-us[1],us[0]])-OMEGA*(a2+R)),tl=Math.abs(V.psi*57.2958);
+    let msg;
+    if(!isB)msg="Stage 2 fell back to Earth";
+    else if(!M.sep)msg="ABORT: fell back with stage 2 attached";
+    else if(V.engFail&&M.brain[0].indexOf('DIVERT')===-1&&xx>20&&V.fuel<8000)msg="DIVERTED · OCEAN (engine out)";
+    else if(xx>20)msg="MISSED "+(landingMode==='rtls'?"LZ-1":"the ship")+": splashdown";
+    else if(!V.legs)msg="CRASH: legs not deployed";
+    else if(vv>6||h2>3||tl>6)msg="CRASH: too fast or tilted";
+    else msg=landingMode==='rtls'?"LANDED · LZ-1":"LANDED";
+    V.done={ok:msg.startsWith("LANDED"),msg,dx:xx,vv,hh:h2,tl};
+    V.v=[0,0];
+    // FIX: remember the touchdown point in the planet's rotating frame so the booster
+    // stays attached to the surface instead of hanging frozen in inertial space.
+    V.landR=Math.hypot(V.r[0],V.r[1]);
+    V.landPhi=Math.atan2(V.r[1],V.r[0])-OMEGA*M.t;
+  }
+}
+function step(M,E,fB,fS){
+  const B=M.B,S=M.S;
+  if(!B.done)stepV(M,B,E,fB);
+  if(!M.sep&&B.ctl.separate&&!B.done&&B.up){
+    M.sep=true;M.sepT=M.t;const ax=axisOf(B);S.live=true;
+    S.r=[...B.r];S.v=[B.v[0]+ax[0]*.8,B.v[1]+ax[1]*.8];
+    B.v=[B.v[0]-ax[0]*.25,B.v[1]-ax[1]*.25];
+    S.psi=B.psi;S.ctl.pitch=B.psi*57.2958;M.lock=M.t+2.5;
+  }
+  if(S.live&&!S.done){
+    stepV(M,S,E,fS);
+    const s=S.s;
+    if(s.peri>140000&&s.alt>140000&&S.thr===0)S.done={ok:true,msg:"ORBIT "+(s.peri/1000).toFixed(0)+" × "+(Math.min(s.apo,9e8)/1000).toFixed(0)+" km"};
+  }
+  M.t+=DT;
+  // FIX: landed vehicles stay pinned to the rotating surface (no free inertial drift).
+  // Re-derives position and surface velocity from the stored touchdown arc each step.
+  [B,S].forEach(V=>{
+    if(V.done&&V.landPhi!==undefined){
+      const th=V.landPhi+OMEGA*M.t;
+      V.r=[V.landR*Math.cos(th),V.landR*Math.sin(th)];
+      V.v=[-OMEGA*V.landR*Math.sin(th),OMEGA*V.landR*Math.cos(th)];
+    }
+  });
+  if(M.t>1500)M.over=true;
+  if(B.done&&(S.done||!S.live))M.over=true;
+}
+const compile=code=>new Function('"use strict";'+code+'\n;return typeof update==="function"?update:null')();
+/* Seeded, chunked batch: one flight per timer tick so the UI stays responsive; every run is replayable from its seed */
+function batch(fB,fS,n,done,tick){
+  const rows=[];let i=0;
+  const one=()=>{
+    const seed=1000+i,r=seeded(seed);RNG=r;
+    const M2=mkM(),E2={w:(r()*2-1)*25,dens:.85+r()*.3,gust:true,entryBurn:false,engineFail:true,intel:true};
+    let k=0;while(!M2.over&&k++<30000)step(M2,E2,fB,fS);
+    RNG=Math.random;
+    const b=M2.B.done,s=M2.S.done;
+    rows.push({seed,w:E2.w,land:!!(b&&b.ok),orb:!!(s&&s.ok),dx:b?b.dx:NaN,why:b?b.msg:"timeout"});
+    i++;tick&&tick(i,n);
+    if(i<n)setTimeout(one,0);else done(rows);
+  };
+  one();
+}
+
+/* ===================== FLIGHT CONTROLLERS · IAPFE v5 ===================== */
+const PRE=[`// IAPFE v5 BOOSTER: predictive guidance in the rotating-planet frame, closed on sensor feedback.
+// Every step the brain integrates its own copy of the physics (gravity, rotating air, drag, fins)
+// to predict where it will land, then picks MECO, boostback cutoff, fin deflection and the
+// landing-burn start from that prediction. Terminal descent uses E-guidance (position+velocity targeting).
+// Wind and air density are estimated from the local sensors (s.wind, s.rho), not read from the settings.
+function update(s, c, mem) {
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  const isRTLS = (s.targetBase !== undefined ? s.targetBase : s.target) < 10000;
+  const OM = s.omega, RS = s.R, Rr = RS + s.alt, MU = s.g * Rr * Rr, UPPER = 101000;
+  const brain = (m) => { if (mem.brainMsg !== m) mem.brainMsg = m; };
+  const prof = (h) => (0.35 + 1.1 * Math.exp(-Math.pow((h - 11000) / 6000, 2))) * Math.exp(-Math.max(0, h - 30000) / 20000);
+  const pNow = prof(s.alt), w0e = (s.alt < 60000 && pNow > 0.02) ? cl(s.wind / pNow, -45, 45) : 0;
+  const dEst = s.alt < 80000 ? cl(s.rho / (1.225 * Math.exp(-Math.max(s.alt, 0) / 8500)), 0.5, 1.6) : 1;
+  const wEst = (h) => w0e * prof(h);
+  const rhoAt = (h) => 1.225 * Math.exp(-Math.max(h, 0) / 8500) * dEst;
+  const relT = s.vx - (s.wind + OM * Rr), relR = s.vy;
+  const retro = Math.atan2(-relT, -relR) * 57.2958;           // nose against the airflow (engines-first)
+  const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
+
+  // air-brake law: tilt the vehicle to raise drag area just enough to hold the airspeed envelope vAllow(h)
+  const cdaLaw = (h, sp, q, mass) => { if (q < 800) return 6.5; const a = cl(1.2 * (sp - (250 + Math.max(0, h - 3000) * 0.03)), 0, 50); return a <= 0 ? 6.5 : cl(mass * (a + 6) / q, 6.5, 200); };
+  const alphaOf = (cda) => Math.asin(Math.sqrt(cl((cda - 6.5) / 193.5, 0, 1))) * 57.2958;
+  // --- the brain's own physics model: coast to stopAlt, returns ground-relative landing prediction ---
+  const predict = (fin, stopAlt, mass) => {
+    let r = Rr, vr = s.vy, vt = s.vx, x = s.x, i = 0;
+    while (r - RS > stopAlt && i++ < 2500) {
+      const h = r - RS, dt = h > 40000 ? 1 : h > 10000 ? 0.5 : 0.25;
+      const rt = vt - (wEst(h) + OM * r), sp = Math.hypot(rt, vr) || 1e-6;
+      const q = 0.5 * rhoAt(h) * sp * sp, D = q * cdaLaw(h, sp, q, mass);
+      let nt = -vr / sp, nr = rt / sp; if (nt < 0) { nt = -nt; nr = -nr; }
+      const F = fin * q * 5;
+      const at = (-D * rt / sp + F * nt) / mass - vr * vt / r;
+      const ar = (-D * vr / sp + F * nr) / mass - MU / (r * r) + vt * vt / r;
+      vt += at * dt; vr += ar * dt; r += vr * dt; x += RS * (vt / r - OM) * dt;
+    }
+    return { x, h: r - RS, vr, ug: vt - OM * r };
+  };
+  // ground miss at touchdown if we keep gliding to stopAlt, then bleed horizontal speed linearly
+  const missOf = (p) => p.x + 0.5 * p.ug * (2 * p.h / (Math.max(-p.vr, 0) + 10)) - (mem.divert ? 45000 : 0);
+
+  if (s.engFail && !mem.failLogged) { mem.failLogged = true; brain('ENGINE 0 FAILED — IAPFE REPLANNING · thrust ' + Math.round(s.engHealth * 100) + '%'); }
+
+  // ================= ASCENT AND MECO =================
+  if (!s.sep) {
+    mem.stage = mem.stage || 'ascent';
+    c.engines = 9; c.legs = false; c.fins = 0;
+    if (mem.stage === 'ascent') {
+      c.throttle = s.q > 38000 ? 0.52 : s.q > 26000 ? 0.72 : (s.gLoad > 3.7 ? 0.75 : 1);
+      c.pitch = s.t < 8 ? 0 : 90 * Math.min(1, Math.pow(s.alt / 95000, 0.52));
+      const floor = isRTLS ? 110000 : 14000;
+      let cut = s.fuel <= floor;
+      if (!isRTLS && !cut && s.alt > 40000 && s.fuel < 200000) {          // ship: stop when the ballistic arc reaches the deck
+        const m0 = missOf(predict(0, 2000, s.mass - UPPER));
+        mem.meco = m0;
+        if (m0 >= 0) cut = true;
+      }
+      if (s.engFail && s.speed < 1750 && s.fuel > 9000) cut = false;       // engine out: burn on to velocity
+      if (cut || s.fuel < 9000) { mem.stage = 'meco'; mem.t0 = s.t; }
+    } else {
+      c.throttle = 0;
+      if (s.t - mem.t0 > 2) c.separate = true;
+    }
+    return;
+  }
+
+  c.legs = s.alt < 1200 && s.vy < 0;
+  const mass = s.mass;
+  const Tsing = 914000 - 69000 * Math.exp(-Math.max(s.alt, 0) / 8500);
+  const wantEng = (s.engFail || mass * s.g * (s.engines >= 3 ? 1.35 : 1.5) > Tsing) ? 3 : 1;   // heavy: start on 3 engines, drop to 1 as it lightens
+  c.engines = wantEng;
+  const amax = Math.min(Math.max(s.thrustMax / mass, 1), s.maxTwr * s.g);
+
+  // ================= RTLS BOOSTBACK: burn until the predicted landing sits on LZ-1 =================
+  if (isRTLS && !mem.bbDone) {
+    const m0 = missOf(predict(0, 2000, mass));
+    mem.miss = m0;
+    if (m0 > 0 && s.fuel > 14000 && s.alt > 15000) {
+      c.engines = 3; c.fins = 0;
+      const want = -78;
+      c.pitch = want;
+      c.throttle = Math.abs(angDiff(s.tilt, want)) < 14 ? 1 : 0;
+      brain('BOOSTBACK — predicted miss ' + Math.round(m0 / 1000) + ' km east of LZ-1');
+      return;
+    }
+    mem.bbDone = true;
+    brain('BOOSTBACK DONE — predicted miss ' + Math.round(m0) + ' m');
+  }
+
+  // ================= optional ENTRY BURN =================
+  if (!mem.entryDone) {
+    const inWin = s.entryEnabled && s.alt < 55000 && s.alt > 28000 && s.vy < 0 && s.speed > 1400;
+    if (inWin && ((s.heatRate || 0) > 1.2 || (s.q > 10000 && s.heat > 5e6)) && s.fuel > 16000) {
+      mem.entryBurn = true; if (mem.entryT0 === undefined) mem.entryT0 = s.t; brain('ENTRY BURN — 3 ENG · heatRate ' + (s.heatRate || 0).toFixed(1));
+    }
+    if (mem.entryBurn) {
+      if (s.speed < 1550 || s.alt < 29000 || s.fuel < 12000 || s.t - mem.entryT0 > 7) { mem.entryBurn = false; mem.entryDone = true; }
+      else { c.engines = 3; c.throttle = 0.85; c.pitch = retro; c.fins = 0; c.legs = false; return; }
+    } else if (s.alt < 22000 || (inWin && s.speed < 1400)) mem.entryDone = true;
+  }
+
+  // ================= ENGINE-OUT FALLBACK =================
+  if (s.engFail && s.thrustMax < 100000 && !mem.landingFallback && s.alt < 9500 && s.vy < 0) {
+    mem.landingFallback = true; brain('LANDING ENGINE FAILED — SWITCHING TO 3-ENG LANDING');
+  }
+
+  // ================= DIVERT if the target is out of reach =================
+  if (!mem.burn && !mem.divert && s.alt > 6000 && s.alt < 40000 && s.fuel < 9500) {
+    const p = predict(0, 2000, mass);
+    if (Math.abs(p.x) > 30000) { mem.divert = true; brain('DIVERTING TO OCEAN — fuel low, cannot make target'); }
+  }
+
+  // ================= GLIDE: steer the fins with a Newton step on the predicted miss (replanned at 5 Hz) =================
+  const gx = mem.divert ? s.x - 45000 : s.x;
+  if (!mem.burn && s.alt > 2500) {
+    if ((mem.gk = (mem.gk || 0) + 1) % 4 === 1 || mem.fin === undefined) {
+      const m0 = missOf(predict(0, 2000, mass)), m1 = missOf(predict(0.5, 2000, mass)), S = (m1 - m0) / 0.5;
+      mem.miss = m0;
+      mem.fin = S > 120 ? cl(-m0 / S, -1, 1) : 0;
+    }
+    c.fins = mem.fin;
+    if (Math.abs(s.wind) > 12 && !mem.windLogged) { mem.windLogged = true; brain('STRONG WIND ' + Math.round(s.wind) + ' m/s — FINS COMPENSATING'); }
+  }
+
+  // ================= LANDING BURN START: predicted vertical burn (with drag) ends just above the deck =================
+  if (!mem.burn && s.vy < 0 && s.alt < 45000) {
+    let h = s.alt, v = -s.vy, ut = relT, m = mass;
+    const nEng = wantEng === 3 ? (s.engFail ? 2 : 3) : 1;
+    for (let i = 0; i < 600 && v > 2.5 && h > 0; i++) {
+      const pr = Math.exp(-Math.max(h, 0) / 8500), T = Math.min(0.74 * (914000 - 69000 * pr) * nEng, s.maxTwr * m * s.g);
+      const sp = Math.hypot(v, ut) || 1, D = 0.5 * 1.225 * pr * dEst * sp * sp * 6.5;
+      v -= (T / m - s.g + D * v / sp / m) * 0.25; ut -= D * ut / sp / m * 0.25;
+      h -= v * 0.25; m -= T / 2943 * 0.25;
+    }
+    if (h < 40) { mem.burn = true; brain('LANDING BURN — x ' + Math.round(s.x) + ' m · vg ' + Math.round(s.vg) + ' m/s'); }
+  }
+  if (!mem.burn) {
+    c.throttle = 0;
+    const spNow = Math.hypot(relT, relR);
+    c.pitch = retro + alphaOf(cdaLaw(s.alt, spNow, s.q, mass));
+    return;
+  }
+
+  // ================= TERMINAL DESCENT: vertical profile + lateral E-guidance =================
+  const z = Math.max(s.alt, 0), w = s.vy, u = s.vg;
+  const aDec = Math.max(0.68 * (amax - s.g), 2.5);
+  const vt = -(Math.sqrt(2 * aDec * z) + 0.8);
+  const aUp = s.g + aDec + 2.0 * (vt - w);
+  const Ttot = 2 * z / (Math.max(-w, 0) + 1.5);
+  let ax;
+  if (z > 14) { const Tl = Math.max(Ttot - 2.5, 1.2); ax = -6 * gx / (Tl * Tl) - 4 * u / Tl; }
+  else ax = -0.12 * gx - 1.1 * u;
+  ax = cl(ax, -Math.min(12, 0.55 * aUp), Math.min(12, 0.55 * aUp));
+  // fins take the lateral load while the air is dense; the engine tilt takes whatever is left
+  const fMax = Math.max(s.q, 1) * 5 / mass;
+  let axEng = ax;
+  if (s.q > 2500 && z > 60) { const f = cl(ax / fMax, -1, 1); c.fins = f; axEng = ax - f * fMax; } else c.fins = 0;
+  if (w > vt + 1.5 && z > 12) { c.throttle = 0; c.pitch = retro; return; }   // ahead of the profile: coast, relight later
+  c.throttle = Math.hypot(axEng, aUp) * mass / Math.max(s.thrustMax, 1);
+  const lim = z < 12 ? 0 : z < 45 ? 10 : z < 150 ? 15 : 30;
+  c.pitch = cl(Math.atan2(axEng, Math.max(aUp, 5)) * 57.2958, -lim, lim);
+}
+`,
+`// STAGE 2 IAPFE: to 200 km circular orbit, max-g aware.
+function update(s, c, mem) {
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  c.engines = 1;
+  if (s.peri > 190000) { c.throttle = 0; return; }
+  c.throttle = s.gLoad > 5 ? 0.8 : 1;
+  const vyWant = cl((200000 - s.alt) * 0.02, 0, 900);
+  const gEff = s.g - s.vx * s.vx / (s.R + s.alt);
+  const need = gEff + 1.0 * (vyWant - s.vy);
+  const el = Math.asin(cl(need / (s.thrustMax / s.mass), -0.5, 1));
+  c.pitch = 90 - el * 57.3;
+}
+`];
+
+/* ===================== CAMERA AND RENDERING · TRUE SCALE + POLISH ===================== */
+let K=10,span=160,view=0,ctx=null;
+const vis=r=>{const a=Math.atan2(r[1],r[0])*K,q=Math.hypot(r[0],r[1])-R+R/K;return[q*Math.cos(a),q*Math.sin(a)]};
+const upV=r=>{const a=Math.atan2(r[1],r[0])*K;return[Math.cos(a),Math.sin(a)]};
+const follow=()=>view===2&&M.S.live?M.S:(view===1?M.B:(M.S.live?M.S:M.B));
+const fitSpan=()=>2.1*(R/K+250000),spanMax=()=>2.3*(R/K+400000);
+let Cm=[0,0],Uc=[0,1],Ec=[1,0],k=1,W_=1,H_=1,YC=0;
+function setCam(W,H){
+  const T=follow(),u=upV(T.r);
+  Uc=u;Ec=[-u[1],u[0]];
+  Cm=view===0?[0,0]:vis(T.r);
+  YC=view===0?H*.56:H*.64;
+  k=H/span;W_=W;H_=H;
+}
+const P=p=>{const a=p[0]-Cm[0],b=p[1]-Cm[1];return[W_/2+(a*Ec[0]+b*Ec[1])*k,YC-(a*Uc[0]+b*Uc[1])*k]};
+const arc=(Rr,a0,a1,n)=>{const o=[];for(let i=0;i<=n;i++){const a=a0+(a1-a0)*i/n;o.push(P([Rr*Math.cos(a),Rr*Math.sin(a)]))}return o};
+const trace=pts=>pts.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));
+function disc(Rr){
+  const ac=Math.atan2(Uc[1],Uc[0]),th=Math.min(Math.PI,1.5*Math.hypot(W_,H_)/(Rr*k));
+  ctx.beginPath();
+  if(th>=Math.PI){trace(arc(Rr,0,2*Math.PI,200));ctx.closePath();return}
+  const pts=arc(Rr,ac-th,ac+th,100),Po=P([0,0]),D=3*Math.hypot(W_,H_);
+  const ext=q=>{const dx=Po[0]-q[0],dy=Po[1]-q[1],l=Math.hypot(dx,dy)||1;return[q[0]+dx/l*D,q[1]+dy/l*D]};
+  trace(pts);const a=ext(pts[pts.length-1]),b=ext(pts[0]);
+  ctx.lineTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.closePath();
+}
+function band(r0,r1,a0,a1,n){ctx.beginPath();trace(arc(r1,a0,a1,n).concat(arc(r0,a1,a0,n)));ctx.closePath()}
+function atSurface(phi,fn){
+  const a=phi*K,s=P([R/K*Math.cos(a),R/K*Math.sin(a)]),u=[Math.cos(a),Math.sin(a)];
+  if(s[0]<-W_||s[0]>2*W_||s[1]<-H_||s[1]>2*H_)return s;
+  ctx.save();ctx.translate(s[0],s[1]);ctx.rotate(Math.atan2(dot(u,Ec),dot(u,Uc)));ctx.scale(k,k);fn();ctx.restore();return s;
+}
+const bx=(x0,y0,x1,y1,c)=>{ctx.fillStyle=c;ctx.fillRect(x0,-y1,x1-x0,y1-y0)},ln=(a,b,c,d)=>{ctx.moveTo(a,-b);ctx.lineTo(c,-d)};
+function pad(){
+  bx(-45,-3,45,.4,"#8d939b");bx(-7,.4,7,3,"#4c5159");bx(-7,3,-5.5,6,"#3a3f46");bx(5.5,3,7,6,"#3a3f46");
+  bx(16,0,17,82,"#c9cdd2");bx(20,0,21,82,"#c9cdd2");
+  ctx.strokeStyle="#aeb3b9";ctx.lineWidth=.35;ctx.beginPath();
+  for(let y=0;y<80;y+=5){ln(17,y,20,y+5);ln(20,y,17,y+5)}
+  ctx.stroke();
+  bx(15,82,22,84,"#8a9099");ctx.strokeStyle="#d8dde2";ctx.lineWidth=.3;ctx.beginPath();ln(18.5,84,18.5,92);ctx.stroke();
+  bx(26,0,60,16,"#b5bcc4");bx(26,16,60,17,"#777e87");
+}
+function lzPad(){
+  bx(-32,-1.2,32,0,"#7d848d");bx(-28,-.2,28,.15,"#9aa1a9");
+  ctx.fillStyle="#e8ecf0";ctx.font="700 11px system-ui";ctx.textAlign="center";ctx.fillText("H",0,-9);ctx.textAlign="left";
+  ctx.strokeStyle="#e8ecf0";ctx.lineWidth=.7;ctx.beginPath();ctx.arc(0,-8,13,0,7);ctx.stroke();
+  ctx.fillStyle="#ffb56b";[-28,-14,0,14,28].forEach(x=>{ctx.beginPath();ctx.arc(x,-.2,1.1,0,7);ctx.fill()});
+}
+function ship(){
+  bx(-52,-9,52,0,"#2b323a");bx(-52,-1,52,.8,"#3d444d");bx(-12,.8,12,1.1,"#f2f4f6");
+  bx(34,.8,48,13,"#e9edf1");bx(36,13,46,18,"#cfd5db");bx(-50,.8,-44,3,"#555c65");
+  ctx.fillStyle="rgba(40,110,170,.85)";ctx.fillRect(-60,-2.2,120,2.2);
+  ctx.fillStyle="#e8ecf0";ctx.font="700 9px system-ui";ctx.textAlign="center";ctx.fillText("OCISLY",0,-4);ctx.textAlign="left";
+}
+const label=(s,t,u1)=>{ctx.fillStyle="#eaf5ff";ctx.beginPath();ctx.arc(s[0],s[1],3*u1,0,7);ctx.fill();ctx.font=10*u1+"px system-ui";ctx.fillText(t,s[0]+7*u1,s[1]-6*u1)};
+function predict(V){
+  const out=[],r=[V.r[0],V.r[1]],v=[V.v[0],V.v[1]],r0=Math.hypot(r[0],r[1]),eps=dot(v,v)/2-MU/r0;
+  if(Math.hypot(v[0],v[1])<30)return{out,apo:null};
+  const dt=eps<0?cl(2*Math.PI*Math.sqrt(Math.pow(-MU/(2*eps),3)/MU)/240,.35,16):5;
+  let ang=0,prev=Math.atan2(r[1],r[0]),mx=0,ai=-1;
+  for(let i=0;i<720;i++){
+    const rr=Math.hypot(r[0],r[1]);if(rr<R&&i>2)break;
+    const g=MU/(rr*rr*rr);
+    v[0]-=g*r[0]*dt;v[1]-=g*r[1]*dt;
+    r[0]+=v[0]*dt;r[1]+=v[1]*dt;
+    out.push(vis(r));
+    if(rr>mx){mx=rr;ai=i}
+    const a=Math.atan2(r[1],r[0]);let d=a-prev;
+    if(d>Math.PI)d-=2*Math.PI;if(d<-Math.PI)d+=2*Math.PI;
+    ang+=d;prev=a;if(Math.abs(ang)>2*Math.PI)break;
+  }
+  return{out,apo:ai>0&&ai<out.length-2?[out[ai],mx-R]:null};
+}
+const fmtAlt=m=>m>=10000?(m/1000).toFixed(1)+" km":Math.round(m)+" m";
+function flame(y0,thr,eng,alt,vac){
+  const sc=Math.sqrt(eng/9),ex=1+cl(alt/45000,0,2.2),flick=.92+.16*Math.sin(M.t*47+eng*2.1);
+  const w=(vac?1.5:3.2*sc+.4)*ex*(.6+.4*thr),L=(vac?12*(1+cl(alt/60000,0,.6)):7+28*sc)*(.45+.55*thr)*flick;
+  if(eng===3&&!vac){
+    [-1.1,0,1.1].forEach(xo=>{
+      [[1,"rgba(255,150,50,"],[.45,"rgba(255,245,205,"]].forEach(([f,c],i)=>{
+        const g=ctx.createLinearGradient(0,-y0,0,-y0+L*f);
+        g.addColorStop(0,c+(i?".95":".85")+")");g.addColorStop(1,c+"0)");
+        ctx.fillStyle=g;ctx.beginPath();
+        ctx.moveTo(xo-w*f/2*.6,-y0);ctx.quadraticCurveTo(xo-w*f*.4,-y0+L*f*.45,xo,-y0+L*f);ctx.quadraticCurveTo(xo+w*f*.4,-y0+L*f*.45,xo+w*f/2*.6,-y0);
+        ctx.fill();
+      });
+    });
+    return;
+  }
+  [[1,"rgba(255,150,50,"],[.45,"rgba(255,245,205,"]].forEach(([f,c],i)=>{
+    const g=ctx.createLinearGradient(0,-y0,0,-y0+L*f);
+    g.addColorStop(0,c+(i?".95":".85")+")");g.addColorStop(1,c+"0)");
+    ctx.fillStyle=g;ctx.beginPath();
+    ctx.moveTo(-w*f/2,-y0);ctx.quadraticCurveTo(-w*f*.65,-y0+L*f*.45,0,-y0+L*f);ctx.quadraticCurveTo(w*f*.65,-y0+L*f*.45,w*f/2,-y0);
+    ctx.fill();
+  });
+  if(!vac&&alt>25000){
+    ctx.fillStyle="rgba(255,255,255,.85)";
+    for(let i=0;i<3;i++){ctx.beginPath();ctx.ellipse(0,-y0-L*(.25+i*.22),w*.18,w*.07,0,0,7);ctx.fill()}
+  }
+}
+const bodyGrad=()=>{
+  const g=ctx.createLinearGradient(-1.85,0,1.85,0);
+  g.addColorStop(0,"#97a3b0");g.addColorStop(.3,"#f3f6f9");g.addColorStop(.65,"#d8dfe7");g.addColorStop(1,"#808b99");
+  return g;
+};
+function s2sprite(){
+  ctx.fillStyle="#44484f";ctx.beginPath();ctx.moveTo(-.5,-2.9);ctx.lineTo(.5,-2.9);ctx.lineTo(1.3,0);ctx.lineTo(-1.3,0);ctx.fill();
+  bx(-1.3,0,1.3,.25,"#a9714a");
+  ctx.fillStyle=bodyGrad();ctx.fillRect(-1.85,-16.1,3.7,13.3);
+  bx(-1.85,2.8,1.85,3.6,"#1d1f23");bx(-1.85,14.8,1.85,15.2,"#9aa3ad");
+  const g=ctx.createLinearGradient(-2.6,0,2.6,0);
+  g.addColorStop(0,"#9aa6b3");g.addColorStop(.35,"#f6f8fb");g.addColorStop(1,"#7f8a98");
+  ctx.fillStyle=g;ctx.beginPath();
+  ctx.moveTo(-2.6,-16.1);ctx.lineTo(-2.6,-22);ctx.quadraticCurveTo(-2.4,-27,0,-29.6);ctx.quadraticCurveTo(2.4,-27,2.6,-22);ctx.lineTo(2.6,-16.1);
+  ctx.closePath();ctx.fill();
+  ctx.strokeStyle="rgba(60,70,85,.5)";ctx.lineWidth=.12;ctx.beginPath();ln(0,16.1,0,29.4);ctx.stroke();
+}
+function boosterSprite(V,sep){
+  ctx.strokeStyle="#2f343a";ctx.lineWidth=.42;ctx.beginPath();
+  if(V.legs){
+    [-1,1].forEach(s=>{ln(s*1.85,9,s*5.7,.2);ln(s*1.85,4,s*4,1.4)});
+    ctx.stroke();
+    [-1,1].forEach(s=>bx(s*5.7-.8,0,s*5.7+.8,.35,"#2f343a"));
+  } else {
+    ctx.stroke();
+    [-1,1].forEach(s=>bx(s*1.85-(s<0?.35:0),1.5,s*1.85+(s>0?.35:0),11,"#2b3036"));
+  }
+  ctx.fillStyle=bodyGrad();ctx.fillRect(-1.85,-41.2,3.7,39.7);
+  bx(-1.85,1.5,1.85,9,"rgba(20,20,24,.5)");bx(-1.85,38,1.85,41.2,"#1c1e22");bx(-1.85,10,1.85,10.3,"rgba(90,100,115,.5)");
+  if(sep){
+    const f=cl(V.ctl.fins||0,-1,1);
+    [-1,1].forEach(s=>{
+      ctx.save();ctx.translate(s*2.15,36.8);ctx.rotate(s*f*.35);
+      bx(-.25,-1.6,.25,1.6,"#2b3036");
+      ctx.strokeStyle="rgba(180,190,200,.55)";ctx.lineWidth=.07;ctx.beginPath();
+      for(let yy=-1.4;yy<1.6;yy+=.45)ln(-.25,yy,.25,yy);
+      ctx.stroke();ctx.restore();
+    });
+  }
+  [-1,1].forEach(s=>{
+    if(sep){
+      bx(s>0?1.85:-3.5,36.6,s>0?3.5:-1.85,38.2,"#30343a");
+      ctx.strokeStyle="rgba(190,200,210,.5)";ctx.lineWidth=.07;ctx.beginPath();
+      for(let x=1.95;x<3.5;x+=.3)ln(s*x,36.6,s*x,38.2);
+      ctx.stroke();
+    } else bx(s>0?1.85:-2.2,36.4,s>0?2.2:-1.85,38.4,"#30343a");
+  });
+  bx(-1.6,.4,1.6,1.5,"#25272b");[-1.05,0,1.05].forEach(x=>bx(x-.35,.4,x+.35,1,"#464a51"));
+}
+function drawVeh(V,kind){
+  const s=P(vis(V.r)),up=upV(V.r),e=[-up[1],up[0]],ax=[up[0]*Math.cos(V.psi)+e[0]*Math.sin(V.psi),up[1]*Math.cos(V.psi)+e[1]*Math.sin(V.psi)];
+  const ang=Math.atan2(dot(ax,Ec),dot(ax,Uc)),len=kind==="stack"?68:kind==="booster"?42:30,u1=Math.max(1,W_/900),S=V.s||{alt:0,q:0,speed:0};
+  if(len*k<10*u1){
+    ctx.save();ctx.translate(s[0],s[1]);ctx.rotate(ang);
+    ctx.fillStyle=V===M.B?"#ffb46e":"#65d8e9";
+    ctx.beginPath();ctx.moveTo(0,-8*u1);ctx.lineTo(5*u1,5*u1);ctx.lineTo(-5*u1,5*u1);ctx.closePath();ctx.fill();
+    ctx.restore();
+    ctx.fillStyle="#fff";ctx.font=10*u1+"px system-ui";ctx.fillText(V.n.toUpperCase(),s[0]+9*u1,s[1]+4*u1);
+    return;
+  }
+  ctx.save();ctx.translate(s[0],s[1]);ctx.rotate(ang);ctx.scale(k,k);
+  const eng=V.ctl.engines>=9?9:V.ctl.engines>=3?3:1,heat=cl((S.q*S.speed-2e7)/2e8,0,.85),lead=dot(V.v,ax)>0?len:0;
+  if(V.thr>0)kind==="s2"?flame(0,V.thr,1,S.alt,true):flame(.4,V.thr,kind==="stack"?9:eng,S.alt,false);
+  if(kind==="stack"){ctx.save();ctx.translate(0,-38.4);s2sprite();ctx.restore();boosterSprite(V,false)}
+  else if(kind==="booster")boosterSprite(V,true);
+  else s2sprite();
+  if(heat>0){
+    const g=ctx.createRadialGradient(0,-lead,0,0,-lead,22);
+    g.addColorStop(0,`rgba(255,190,110,${heat})`);g.addColorStop(1,"rgba(255,90,30,0)");
+    ctx.fillStyle=g;ctx.fillRect(-25,-lead-25,50,50);
+  }
+  const plasma=cl(((S.heat||0)-8e6)/2.5e7,0,.85);
+  if(plasma>0&&S.alt>18000){
+    const pg=ctx.createRadialGradient(0,-lead*.5,0,0,-lead*.5,30);
+    pg.addColorStop(0,`rgba(255,220,170,${plasma})`);pg.addColorStop(.5,`rgba(255,120,40,${plasma*.55})`);pg.addColorStop(1,"rgba(255,60,10,0)");
+    ctx.fillStyle=pg;ctx.beginPath();ctx.ellipse(0,-lead*.5,16,26,0,0,7);ctx.fill();
+    ctx.strokeStyle=`rgba(255,200,120,${plasma*.8})`;ctx.lineWidth=.5;ctx.beginPath();
+    for(let i=0;i<5;i++){const yy=-lead*.5-18+i*8;ctx.moveTo(-8,yy);ctx.quadraticCurveTo(0,yy+3,8,yy)}
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function scaleBar(W,H){
+  const u1=Math.max(1,W/900),tg=120*u1/k,p=Math.pow(10,Math.floor(Math.log10(tg)));let L=p;
+  [2,5,10].forEach(m=>{if(m*p<=tg)L=m*p});
+  const x=14*u1,y=H*.2,w=L*k;
+  ctx.strokeStyle="#fff";ctx.lineWidth=1.5*u1;ctx.beginPath();
+  ctx.moveTo(x,y);ctx.lineTo(x+w,y);ctx.moveTo(x,y-4*u1);ctx.lineTo(x,y+4*u1);ctx.moveTo(x+w,y-4*u1);ctx.lineTo(x+w,y+4*u1);
+  ctx.stroke();
+  ctx.fillStyle="#fff";ctx.font=10*u1+"px system-ui";ctx.textAlign="left";
+  ctx.fillText(L>=1000?L/1000+" km":L+" m",x,y-8*u1);
+  ctx.textAlign="right";ctx.fillText("CURVATURE ×"+K+(K===1?" (true scale)":" (SFS-style view)"),W-14*u1,y-8*u1);
+  ctx.textAlign="left";
+}
+function drawStars(W,H,f){
+  if(f>0.25)return;
+  ctx.fillStyle="#fff";
+  for(let i=0;i<140;i++){
+    const sx=((i*1973)%1000)/1000*W,sy=((i*3571)%1000)/1000*H,tw=.4+.6*Math.abs(Math.sin(M.t*.7+i));
+    if(sx<W&&sy<H){ctx.globalAlpha=tw*(1-f*2)*.9;ctx.fillRect(sx,sy,1.2,1.2)}
+  }
+  ctx.globalAlpha=1;
+}
+function render(W,H){
+  setCam(W,H);
+  const T=follow(),alt=Math.hypot(T.r[0],T.r[1])-R,f=cl(1-alt/55000,0,1)*cl((250000-span)/200000,0,1),u1=Math.max(1,W/900),Rv=R/K;
+  const rotArc=OMEGA*R*M.t;
+  ctx.fillStyle=`rgb(${Math.round(6+21*f)},${Math.round(8+120*f)},${Math.round(20+193*f)})`;
+  ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.globalAlpha=cl(1-f,0,1)*.9;ctx.fillStyle="#fff8e0";ctx.beginPath();ctx.arc(W*.82,H*.14,10*u1,0,7);ctx.fill();
+  ctx.fillStyle="rgba(255,240,180,.25)";ctx.beginPath();ctx.arc(W*.82,H*.14,22*u1,0,7);ctx.fill();ctx.restore();
+  drawStars(W,H,f);
+  ctx.save();
+  ctx.fillStyle="rgba(255,255,255,.85)";ctx.font=(10*u1)+"px system-ui";
+  ctx.fillText("WIND "+Math.round(E.w)+" m/s",10*u1,16*u1);
+  const wx=10*u1,wy=28*u1,wl=cl(Math.abs(E.w)*1.5,5,40)*u1,dir=E.w>=0?1:-1;
+  ctx.strokeStyle="rgba(255,255,255,.85)";ctx.lineWidth=1.5*u1;ctx.beginPath();
+  ctx.moveTo(wx,wy);ctx.lineTo(wx+dir*wl,wy);
+  ctx.moveTo(wx+dir*wl,wy);ctx.lineTo(wx+dir*wl-4*u1*dir,wy-3*u1);
+  ctx.moveTo(wx+dir*wl,wy);ctx.lineTo(wx+dir*wl-4*u1*dir,wy+3*u1);
+  ctx.stroke();ctx.restore();
+  [[90000,.13],[40000,.11],[12000,.12]].forEach(([h,a])=>{disc(Rv+h);ctx.fillStyle=`rgba(125,180,245,${a})`;ctx.fill()});
+  disc(Rv);
+  const og=ctx.createLinearGradient(0,0,0,H);
+  og.addColorStop(0,"#2a6bc0");og.addColorStop(.45,"#5b9be3");og.addColorStop(1,"#3a7ac0");
+  ctx.fillStyle=og;ctx.fill();ctx.strokeStyle="#b4d8ff";ctx.lineWidth=1.6*u1;ctx.stroke();
+  band(Rv-600,Rv,(-.006+rotArc/R)*K,(.0014+rotArc/R)*K,60);ctx.fillStyle="#648f52";ctx.fill();
+  for(let layer=0;layer<2;layer++){
+    const hgt=9000+layer*6000,al=.16-layer*.05;
+    for(let i=0;i<6;i++){
+      const a=(-.005+i*.0021+layer*.0007+rotArc/R+M.t*.00002*(E.w*.1+1))*K,pts=arc(Rv+hgt,a,a+(.0009+layer*.0004)*K,16);
+      ctx.beginPath();trace(pts);ctx.lineWidth=(2.5+layer*1.5)*u1;ctx.strokeStyle=`rgba(255,255,255,${al})`;ctx.stroke();
+    }
+  }
+  atSurface(rotArc/R,pad);atSurface((LZ+rotArc)/R,lzPad);atSurface((SHIP+rotArc)/R,ship);
+  const targetAng=((landingMode==='rtls'?LZ:SHIP)+rotArc)/R*K;
+  const tp=P([Rv*Math.cos(targetAng),Rv*Math.sin(targetAng)]);
+  ctx.save();
+  ctx.strokeStyle=landingMode==='rtls'?"rgba(255,181,107,.9)":"rgba(120,184,255,.9)";
+  ctx.lineWidth=1.4*u1;ctx.beginPath();ctx.arc(tp[0],tp[1]-6*u1,(7+2*Math.sin(M.t*3))*u1,0,7);ctx.stroke();
+  ctx.restore();
+  if(k*100<40*u1){
+    label(P([Rv*Math.cos(rotArc/R*K),Rv*Math.sin(rotArc/R*K)]),"LAUNCH PAD",u1);
+    label(P([Rv*Math.cos((LZ+rotArc)/R*K),Rv*Math.sin((LZ+rotArc)/R*K)]),"LZ-1 · RTLS",u1);
+    label(P([Rv*Math.cos((SHIP+rotArc)/R*K),Rv*Math.sin((SHIP+rotArc)/R*K)]),"RECOVERY SHIP",u1);
+  }
+  const trail=(V,c)=>{
+    if(V.trail.length<2)return;
+    ctx.strokeStyle=c;ctx.lineWidth=1.5*u1;ctx.beginPath();
+    trace(V.trail.map(p=>P(vis(p))));ctx.lineTo(...P(vis(V.r)));ctx.stroke();
+  };
+  trail(M.B,"rgba(255,180,110,.85)");
+  if(M.S.live)trail(M.S,"rgba(101,216,233,.85)");
+  [M.B,M.S].forEach(V=>{
+    if((V===M.S&&!M.S.live)||V.done)return;
+    const pr=predict(V);if(pr.out.length<2)return;
+    ctx.save();ctx.setLineDash([6*u1,6*u1]);ctx.strokeStyle="rgba(225,232,240,.6)";ctx.lineWidth=1.2*u1;
+    ctx.beginPath();trace(pr.out.map(P));ctx.stroke();ctx.restore();
+    if(pr.out.length>0){
+      const lp=P(pr.out[pr.out.length-1]);
+      ctx.save();ctx.fillStyle="rgba(255,220,120,.95)";ctx.beginPath();
+      ctx.moveTo(lp[0],lp[1]-5*u1);ctx.lineTo(lp[0]+4*u1,lp[1]);ctx.lineTo(lp[0],lp[1]+5*u1);ctx.lineTo(lp[0]-4*u1,lp[1]);
+      ctx.fill();ctx.font=(9*u1)+"px system-ui";ctx.fillStyle="rgba(255,220,120,.9)";ctx.fillText("PRED",lp[0]+6*u1,lp[1]+3*u1);ctx.restore();
+    }
+    ctx.save();ctx.strokeStyle="rgba(255,255,255,.35)";ctx.lineWidth=1*u1;ctx.beginPath();ctx.arc(tp[0],tp[1],1000*k,0,7);ctx.stroke();ctx.restore();
+    if(pr.apo){const q=P(pr.apo[0]);ctx.fillStyle="#fff";ctx.font=10*u1+"px system-ui";ctx.fillText("APO "+fmtAlt(pr.apo[1]),q[0]-20*u1,q[1]-8*u1)}
+  });
+  drawVeh(M.B,M.sep?"booster":"stack");
+  if(M.S.live)drawVeh(M.S,"s2");
+  scaleBar(W,H);
+}
+/* ===================== UI ===================== */
+const $=id=>document.getElementById(id),cv=$("cv");
+ctx=cv.getContext("2d");
+let M=mkM(),E={w:0,dens:1,gust:false,entryBurn:false,engineFail:true,intel:true},fB=null,fS=null,paused=true,acc=0,last=0,preset=0;
+const PRESETS=[160,1500,15000,200000,1000000,0],clampSpan=v=>cl(v,25,spanMax());
+function loadScripts(){$("c0").value=PRE[0];$("c1").value=PRE[1]}loadScripts();
+function readEnv(){
+  E.w=+$("w").value;E.dens=+$("d").value;E.gust=$("g").checked;
+  E.entryBurn=$("entryToggle")?$("entryToggle").checked:false;
+  E.engineFail=$("failToggle")?$("failToggle").checked:true;
+  E.intel=$("intelToggle")?$("intelToggle").checked:true;
+  $("wv").textContent=E.w;$("dv").textContent=E.dens.toFixed(2);
+}
+["w","d","g","entryToggle","failToggle","intelToggle"].forEach(id=>$(id).addEventListener("input",readEnv));
+function compileBoth(){fB=compile($("c0").value);fS=compile($("c1").value);if(!fB||!fS)throw Error("Both scripts must define update(s,c,mem)")}
+function syncTargetUI(){
+  const isRTLS=landingMode==='rtls';
+  $("targetBtn").textContent=isRTLS?"⌖ Launch Site · RTLS":"🚢 Ship · 789 km";
+  $("targetBtn").classList.toggle("active",isRTLS);
+  $("targetShip").classList.toggle("active",!isRTLS);
+  $("targetRTLS").classList.toggle("active",isRTLS);
+  $("targetBadge").textContent=isRTLS?"TARGET: LZ-1 · LAUNCH SITE · BOOSTBACK + AIR-BRAKE":"TARGET: DRONE SHIP · AIR-BRAKE + LANDING BURN";
+}
+function setTarget(mode){if(M.t>0.5&&!M.over)return;landingMode=mode;TARGET=mode==='rtls'?LZ:SHIP;syncTargetUI()}
+$("targetBtn").onclick=()=>setTarget(landingMode==='rtls'?'ship':'rtls');
+$("targetShip").onclick=()=>setTarget('ship');$("targetRTLS").onclick=()=>setTarget('rtls');
+function start(){
+  readEnv();$("log").textContent="";
+  try{compileBoth()}catch(e){$("log").textContent="Script error: "+e.message;return}
+  M=mkM();paused=false;acc=0;$("pauseBtn").textContent="Ⅱ";$("launchBtn").textContent="↻";
+}
+$("launchBtn").onclick=start;
+$("pauseBtn").onclick=()=>{paused=!paused;$("pauseBtn").textContent=paused?"▶":"Ⅱ"};
+$("igniteBtn").onclick=()=>{
+  if(!fB){try{compileBoth()}catch(e){$("log").textContent=e.message;return}}
+  paused=false;M.B.ctl.throttle=1;
+};
+$("sepBtn").onclick=()=>{M.B.ctl.separate=true};
+$("legsBtn").onclick=()=>{M.B.ctl.legs=!M.B.ctl.legs};
+function setView(v){view=v;preset=0;span=v===0?fitSpan():160;document.querySelectorAll("[data-view]").forEach(x=>x.classList.toggle("active",+x.dataset.view===v))}
+document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>setView(+b.dataset.view));
+$("mapBtn").onclick=()=>setView(0);
+$("zin").onclick=()=>span=clampSpan(span/1.6);$("zout").onclick=()=>span=clampSpan(span*1.6);
+$("zreset").onclick=()=>{preset=(preset+1)%PRESETS.length;span=PRESETS[preset]||fitSpan()};
+$("curveBtn").onclick=()=>{K=K===10?1:10;$("curveBtn").textContent="◠"+K;span=view===0?fitSpan():clampSpan(span)};
+cv.addEventListener("wheel",e=>{e.preventDefault();span=clampSpan(span*Math.exp(e.deltaY*.0015))},{passive:false});
+const ptr=new Map();let pd=0;
+cv.addEventListener("pointerdown",e=>{ptr.set(e.pointerId,[e.clientX,e.clientY]);pd=0});
+cv.addEventListener("pointermove",e=>{
+  if(!ptr.has(e.pointerId))return;ptr.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptr.size===2){const [a,b]=[...ptr.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pd)span=clampSpan(span*pd/d);pd=d}
+});
+["pointerup","pointercancel","pointerleave"].forEach(n=>cv.addEventListener(n,e=>{ptr.delete(e.pointerId);pd=0}));
+$("timeBtn").onclick=()=>{const a=[1,5,20,60],i=a.indexOf(+$("spd").value);$("spd").value=a[(i+1)%a.length];$("timeBtn").textContent=$("spd").value+"×"};
+const openDrawer=()=>$("drawer").classList.add("open");
+$("scriptBtn").onclick=openDrawer;$("moreBtn").onclick=openDrawer;$("closeDrawer").onclick=()=>$("drawer").classList.remove("open");
+function setScriptTab(n){$("c0").hidden=n!==0;$("c1").hidden=n!==1;$("scriptB").classList.toggle("active",n===0);$("scriptS").classList.toggle("active",n===1)}
+$("scriptB").onclick=()=>setScriptTab(0);$("scriptS").onclick=()=>setScriptTab(1);$("resetScripts").onclick=loadScripts;
+$("resetBtn").onclick=()=>{M=mkM();paused=true;acc=0;$("launchBtn").textContent="▶";$("pauseBtn").textContent="▶";syncTargetUI()};
+$("saveBtn").onclick=()=>{
+  const data={mission:M,view,span,K,landingMode,wind:$("w").value,density:$("d").value,gust:$("g").checked,scripts:[$("c0").value,$("c1").value]};
+  const a=document.createElement("a"),u=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:"application/json"}));
+  a.href=u;a.download="mission-lab-save.json";a.click();URL.revokeObjectURL(u);
+};
+$("loadBtn").onclick=()=>{
+  const i=document.createElement("input");i.type="file";i.accept=".json,application/json";
+  i.onchange=()=>{
+    const f=i.files[0];if(!f)return;const rd=new FileReader();
+    rd.onload=()=>{
+      try{
+        const d=JSON.parse(rd.result);if(!d.mission?.B||!d.mission?.S)throw Error("Invalid mission file");
+        M=d.mission;K=d.K||10;$("curveBtn").textContent="◠"+K;setView(cl(d.view||0,0,2));span=clampSpan(d.span||span);
+        $("w").value=d.wind??0;$("d").value=d.density??1;$("g").checked=!!d.gust;
+        if(d.scripts){$("c0").value=d.scripts[0];$("c1").value=d.scripts[1]}
+        if(d.landingMode){landingMode=d.landingMode;TARGET=landingMode==='rtls'?LZ:SHIP}
+        readEnv();compileBoth();paused=true;$("pauseBtn").textContent="▶";syncTargetUI();
+      }catch(e){$("log").textContent="Load failed: "+e.message}
+    };
+    rd.readAsText(f);
+  };
+  i.click();
+};
+function fit(){const dpr=Math.min(devicePixelRatio||1,2);cv.width=Math.round(cv.clientWidth*dpr);cv.height=Math.round(cv.clientHeight*dpr)}
+new ResizeObserver(fit).observe(cv);fit();
+const fmt=(v,d=0)=>Number.isFinite(v)?v.toFixed(d):"—";
+function updateHud(){
+  const V=view===2&&M.S.live?M.S:(view===1?M.B:(M.S.live?M.S:M.B)),s=V.s||{alt:0,speed:0,q:0,thrustMax:0,mass:1,g:9.81};
+  $("mAlt").textContent=fmt(s.alt/1000,1)+" km";$("mSpeed").textContent=fmt(s.speed,0)+" m/s";
+  if($("mTw"))$("mTw").textContent=fmt(V.thr*s.thrustMax/Math.max(s.mass,1)/Math.max(s.g,1),2);
+  $("mQ").textContent=fmt(s.q/1000,2)+" kPa";$("mMach").textContent=fmt(s.mach||0,1);$("mHeat").textContent=fmt((s.heat||0)/1e6,0);$("mTime").textContent=fmt(M.t,1)+" s";
+  $("vel").textContent=fmt(s.speed,1)+" m/s";$("thr").textContent=Math.round(V.thr*100)+"%";
+  const dist=M.B.s?Math.abs(M.B.s.x):0;
+  $("mDist").textContent=M.B.done?Math.round(M.B.done.dx)+" m":(M.sep?(dist>=1000?(dist/1000).toFixed(1)+" km":Math.round(dist)+" m"):(landingMode==='rtls'?"150 m":"789 km"));
+  const bp=cl(M.B.fuel/B0*100,0,100),sp=cl(M.S.fuel/S0*100,0,100);
+  $("bFuel").textContent=fmt(bp,0)+"%";$("sFuel").textContent=fmt(sp,0)+"%";$("bBar").style.width=bp+"%";$("sBar").style.width=sp+"%";
+  const isEntry=M.B.mem?.entryBurn,isBoost=M.B.mem?.bbDone===undefined&&M.sep&&landingMode==="rtls"&&!M.B.mem?.entryBurn&&M.B.thr>0;
+  const st=M.S.done?.msg||M.B.done?.msg||(isEntry?"BOOSTER · ENTRY BURN · 3 ENG":isBoost?"BOOSTER · BOOSTBACK · 3 ENG":(M.sep?"STAGE 2 · ASCENT / ORBIT":M.t>0?"BOOSTER · ASCENT":"READY · PAD"));
+  $("status").textContent=(M.B.done&&M.S.done?"BOOSTER: "+M.B.done.msg+" · STAGE 2: "+M.S.done.msg:st).toUpperCase();
+  $("sepBtn").disabled=M.sep||M.B.done!==null;$("legsBtn").classList.toggle("active",M.B.legs);
+  if(M.B.err||M.S.err)$("log").textContent="Controller runtime error: "+(M.B.err||M.S.err);
+  $("targetBtn").disabled=M.t>0.5&&!M.over;$("targetShip").disabled=$("targetRTLS").disabled=$("targetBtn").disabled;
+  const brainEl=$("brainText");
+  if(brainEl)brainEl.innerHTML=(M.B.done?[M.B.done.msg+" · miss "+Math.round(M.B.done.dx)+" m"].concat(M.brain||[]):(M.brain||["Nominal"])).slice(0,2).map((x,i)=>i===0?(x.indexOf("FAILED")>=0||x.indexOf("DIVERT")>=0?'<span class="fail">'+x+'</span>':x):'<span style="color:#a9bacd">'+x+'</span>').join("<br>");
+  const sum=$("summaryCard");
+  if(sum){
+    if(M.over&&M.B.done&&M.S.done){
+      sum.style.display="block";
+      $("summaryTitle").textContent=M.B.done.ok?"LANDED ✓":M.B.done.msg.toUpperCase();
+      $("summaryTitle").style.color=M.B.done.ok?"#8ee3bd":"#ff8a8a";
+      $("summaryBody").innerHTML="Booster: "+M.B.done.msg+"<br>Miss: "+Math.round(M.B.done.dx)+" m · Vv "+(M.B.done.vv||0).toFixed(1)+" m/s · Hh "+(M.B.done.hh||0).toFixed(1)+" m/s<br>Stage 2: "+M.S.done.msg+"<br>Fuel left: Booster "+Math.round(M.B.fuel/B0*100)+"% · Stage 2 "+Math.round(M.S.fuel/S0*100)+"%<br>Brain: "+(M.brain||["Nominal"])[0];
+    } else {
+      sum.style.display="none";
+    }
+  }
+  const dots=$("engDots");
+  if(dots){
+    const fail=!!M.B.engFail;
+    dots.innerHTML=Array.from({length:9},(_,i)=>'<span class="dot'+(fail&&i===0?' bad':'')+'"></span>').join("");
+    $("engLabel").textContent=fail?"8/9 ENG":"9/9 ENG";
+    $("engLabel").style.color=fail?"#ff8a8a":"#eef5ff";
+  }
+}
+function loop(ts){
+  const el=Math.min(.1,(ts-last)/1000||0);last=ts;
+  if(fB&&!paused&&!M.over){
+    acc+=el*(+$("spd").value);let n=0;
+    while(acc>=DT&&!M.over&&n++<240){step(M,E,fB,fS);acc-=DT}
+  }
+  try{render(cv.width,cv.height)}catch(e){$("log").textContent="Render error: "+e.message}
+  try{updateHud()}catch(e){$("log").textContent="HUD error: "+e.message}
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+if($("summaryRetry"))$("summaryRetry").onclick=()=>{if($("summaryCard"))$("summaryCard").style.display="none";if($("resetBtn"))$("resetBtn").click()};
+if($("summaryClose"))$("summaryClose").onclick=()=>{if($("summaryCard"))$("summaryCard").style.display="none"};
+$("batchBtn").onclick=()=>{
+  try{
+    const a=compile($("c0").value),b=compile($("c1").value);
+    if(!a||!b)throw Error("Define update() in both scripts");
+    const N=BATCH_N;
+    $("results").textContent="Running 0/"+N+"…";
+    batch(a,b,N,rows=>{
+      const L=rows.filter(r=>r.land).length,O=rows.filter(r=>r.orb).length,F=rows.filter(r=>r.land&&r.orb).length;
+      const d=rows.filter(r=>r.land).map(r=>r.dx).sort((x,y)=>x-y);
+      const med=d.length?d[d.length>>1]:NaN,p95=d.length?d[Math.min(d.length-1,Math.floor(d.length*.95))]:NaN;
+      const bad=rows.filter(r=>!r.land).slice(0,5).map(r=>r.seed+" ("+r.why+", wind "+r.w.toFixed(0)+")").join("; ");
+      $("results").innerHTML=`${N} trials [${landingMode==='rtls'?'LZ-1 RTLS':'Ship 789 km'}] · IAPFE v5 · booster ${L}/${N} · orbit ${O}/${N} · full ${F}/${N} · median miss ${fmt(med,1)} m · 95th ${fmt(p95,1)} m · random wind, gust phase, density and engine failures`+(bad?`<br>failed seeds: ${bad}`:"");
+    },(i,n)=>{$("results").textContent="Running "+i+"/"+n+"…"});
+  }catch(e){$("results").textContent="Test failed: "+e.message}
+};
+setView(0);readEnv();syncTargetUI();
+</script>
+</body>
+</html>

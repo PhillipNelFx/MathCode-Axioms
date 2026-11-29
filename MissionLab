@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1b1b1b">
-<title>Mission Lab — Flight Operations · IAPFE v5</title>
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Mission Lab — Flight Operations · IAPFE v6.1 Corrected World Model</title>
 <style>
 :root{color-scheme:dark;--glass:rgba(18,29,43,.80);--line:rgba(190,215,240,.20);--txt:#eef5ff;--mut:#a9bacd;--blue:#78b8ff;--green:#8ee3bd;--orange:#ffb56b;--red:#ff8a8a}
 *{box-sizing:border-box}
@@ -98,7 +99,7 @@ button:disabled{opacity:.4}
 <div id="drawer">
  <div id="drawerHead"><strong>MISSION CONTROL · ENGINEERING</strong><button id="closeDrawer">✕</button></div>
  <p>Flight scripts execute at the simulation timestep. Camera controls never modify vehicle state. Save/load stores mission state and editable scripts. Camera: pinch or mouse-wheel to zoom, ⌂ cycles zoom presets (craft, 1.5 km, 15 km, 200 km, 1,000 km, whole planet), ◠ switches curvature between SFS-style (×10) and true scale (×1).</p>
- <div class="callout"><b>IAPFE v5 — Predictive guidance in a consistent rotating frame.</b><br>The launch pad, the air and the vehicle now all co-rotate with the planet (ω = 2π / 86164 s), so ground-relative speed and touchdown speed are measured correctly. The booster brain integrates its own copy of the physics every step to predict where it will land, then decides MECO, boostback cut-off, fin deflection, air-brake angle of attack and landing-burn start from that prediction. Terminal descent uses E-guidance (position and velocity targeting). Ship = downrange to 789 km. RTLS = boostback to LZ-1, 150 m from the pad.</div>
+ <div class="callout"><b>IAPFE v6.1 — Corrected plant/controller atmosphere and single-source attitude state.</b><br>The launch pad, the air and the vehicle now all co-rotate with the planet (ω = 2π / 86164 s), so ground-relative speed and touchdown speed are measured correctly. The booster brain integrates its own copy of the physics every step to predict where it will land, then decides MECO, boostback cut-off, fin deflection, air-brake angle of attack and landing-burn start from that prediction. Terminal descent uses E-guidance (position and velocity targeting). Ship = downrange to 789 km. RTLS = boostback to LZ-1, 150 m from the pad.</div>
  <div class="section">INTELLIGENCE & REALISM</div>
  <div class="row"><label><span>Engine failure (random)</span><input id="failToggle" type="checkbox" checked></label><label><span>Entry burn (experimental)</span><input id="entryToggle" type="checkbox"></label><label><span>Intelligence (replan)</span><input id="intelToggle" type="checkbox" checked></label></div>
  <p>Engine failure: ~12% of flights, one centre engine fails at a random time. The brain detects the thrust drop, extends the ascent burn, and if the landing engine is out it lands on three engines. If landing becomes impossible it diverts to the ocean to protect the ship / pad.</p>
@@ -137,7 +138,45 @@ function windAt(h,t,E,ph){
   const turb=0.18*Math.sin(t*1.7+p[2])*Math.sin(t*.31+p[3]);
   return base*(1+gust+turb)*dec;
 }
-const veh=o=>Object.assign({ctl:{throttle:0,pitch:0,fins:0,legs:false,engines:9,separate:false},thr:0,trail:[],done:null,legs:false,err:"",psi:0,v:[0,0],r:[R,0],mem:{},s:null,cnt:0,gLoad:0},o);
+/* ===================== IAPFE v6 WORLD MODEL =====================
+   Atmosphere is one coherent provider: pressure, density, temperature, sound
+   speed and viscosity come from the same layered hydrostatic model. The vehicle
+   also carries a quaternion attitude and body angular-rate state. The existing
+   2D operational renderer reads the projected state; it does not define it. */
+const ATM_LAYERS=[
+  [0,288.15,-0.0065,101325],
+  [11000,216.65,0,22632.06],
+  [20000,216.65,0.001,5474.889],
+  [32000,228.65,0.0028,868.0187],
+  [47000,270.65,0,110.9063],
+  [51000,270.65,-0.0028,66.93887],
+  [71000,214.65,-0.002,3.95642],
+  [84852,186.946,0,0.3734]
+];
+const GAS_R=287.05287,GAMMA=1.4,G0=9.80665;
+function stdAtmo(h,densScale=1){
+  const z=cl(Math.max(0,h),0,120000),gph=R*z/(R+z);let L=ATM_LAYERS[ATM_LAYERS.length-1];
+  for(let i=0;i<ATM_LAYERS.length-1;i++)if(gph>=ATM_LAYERS[i][0]&&gph<ATM_LAYERS[i+1][0]){L=ATM_LAYERS[i];break}
+  const [hb,Tb,a,pb]=L,dh=gph-hb;let T=Tb+a*dh,p;
+  if(Math.abs(a)<1e-12)p=pb*Math.exp(-G0*dh/(GAS_R*T));else p=pb*Math.pow(T/Tb,-G0/(GAS_R*a));
+  if(z>120000){T=186.946;p=0.3734*Math.exp(-(z-84852)/6000)}
+  const rho=Math.max(0,p/(GAS_R*Math.max(T,120))*densScale),mu=1.458e-6*Math.pow(Math.max(T,120),1.5)/(Math.max(T,120)+110.4),sound=Math.sqrt(GAMMA*GAS_R*Math.max(T,120));
+  return {T,p:p*densScale,rho,sound,mu,gph};
+}
+const qnorm=q=>{const n=Math.hypot(q[0],q[1],q[2],q[3])||1;return q.map(x=>x/n)};
+const qmul=(a,b)=>[a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3],a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1],a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0]];
+const qconj=q=>[q[0],-q[1],-q[2],-q[3]];
+const qrot=(q,v)=>{const z=qmul(qmul(q,[0,v[0],v[1],v[2]]),qconj(q));return [z[1],z[2],z[3]]};
+const qz=a=>[Math.cos(a/2),0,0,Math.sin(a/2)];
+function init6Dof(V){if(V.q)return;V.q=qz(V.psi||0);V.wb=[0,0,0];V.I=[Math.max(1,V.dry*.42),Math.max(1,V.dry*.42),Math.max(1,V.dry*.18)];V.att6={roll:0,pitch:V.psi||0,yaw:0};}
+function sync6DofFromPsi(V){
+  // Compatibility mode: V.psi is authoritative for the existing 2D force model.
+  // Quaternion is a normalized diagnostic pose derived from that same scalar state;
+  // it never independently overwrites V.psi or commands thrust.
+  init6Dof(V);V.q=qnorm(qz(V.psi||0));V.wb=[0,0,0];V.att6={roll:0,pitch:V.psi||0,yaw:0};
+}
+
+const veh=o=>Object.assign({ctl:{throttle:0,pitch:0,yaw:0,roll:0,fins:0,legs:false,engines:9,separate:false},thr:0,trail:[],done:null,legs:false,err:"",psi:0,v:[0,0],r:[R,0],mem:{},s:null,cnt:0,gLoad:0},o);
 function mkM(){
   const ph=[0,1,2,3].map(()=>RNG()*6.2832);
   return{
@@ -166,18 +205,18 @@ function stepV(M,V,E,fn){
   }
   const r=Math.hypot(V.r[0],V.r[1])||R,up=[V.r[0]/r,V.r[1]/r],ea=[-up[1],up[0]],alt=r-R;
   const vh=dot(V.v,up),vt=dot(V.v,ea);
-  const pr=Math.exp(-Math.max(alt,0)/8500),rho=1.225*pr*E.dens,w=windAt(alt,M.t,E,M.gustPh);
+  const atm=stdAtmo(alt,E.dens),pressureRatio=cl(atm.p/101325,0,1),rho=atm.rho,w=windAt(alt,M.t,E,M.gustPh);
   // the air co-rotates with the planet: air velocity = wind + OMEGA*r (east)
   const air=w+OMEGA*r;
   const rv=[V.v[0]-air*ea[0],V.v[1]-air*ea[1]],sp=Math.hypot(rv[0],rv[1])||1e-6,u=[rv[0]/sp,rv[1]/sp],q=.5*rho*sp*sp;
   const c=V.ctl,eng=isB?(c.engines>=9?9:c.engines>=3?3:1):1;
   const engHealth=(isB&&V.engFail)?(eng>=9?8/9:eng>=3?2/3:0):1;
   const m=V.dry+V.fuel+(isB?(M.sep?0:M.S.dry+M.S.fuel+PAY):PAY);
-  const Tp=V.Tvac-(V.Tvac-V.Tsl)*pr,phi=Math.atan2(V.r[1],V.r[0]),g=MU/(r*r);
+  const Tp=V.Tvac-(V.Tvac-V.Tsl)*pressureRatio,phi=Math.atan2(V.r[1],V.r[0]),g=MU/(r*r);
   const thrustMax=eng*Tp*engHealth;
   const rotTargetArc=targetArcAt(M.t);
-  const temp=alt<11000?288.15-6.5*alt/1000:alt<20000?216.65:alt<32000?216.65+(alt-20000)*0.001:228.65+(alt-32000)*0.0028;
-  const aSound=Math.sqrt(1.4*287*Math.max(temp,180)),mach=sp/aSound,heat=rho*sp*sp*sp,heatRate=1.83*Math.sqrt(rho)*Math.pow(sp/1000,3);
+  const temp=atm.T;
+  const aSound=atm.sound,mach=sp/aSound,heat=rho*sp*sp*sp,heatRate=1.83*Math.sqrt(rho)*Math.pow(sp/1000,3);
   const ax0=axisOf(V),alpha=Math.acos(cl(dot(ax0,u),-1,1))*57.2958;
   const eps=(vh*vh+vt*vt)/2-MU/r,hh=r*vt;
   let apo=1e9,peri=-R;
@@ -190,11 +229,12 @@ function stepV(M,V,E,fn){
     thrustMax,g,omega:OMEGA,rotSpeed:OMEGA*R,maxTwr:isB?MAX_TWR:99,
     apo,peri,R,sep:M.sep,sinceSep:M.sep?M.t-M.sepT:0,
     engines:eng,target:rotTargetArc,targetBase:TARGET,targetName:landingMode==='rtls'?'LZ-1':'Ship',
-    mach,heat,heatRate,alpha,engHealth,engFail:!!V.engFail,gLoad:V.gLoad,
+    mach,heat,heatRate,alpha,engHealth,engFail:!!V.engFail,gLoad:V.gLoad,temperature:atm.T,pressure:atm.p,pressureRatio,densityRatio:atm.rho/1.225,sound:atm.sound,viscosity:atm.mu,attitude:V.att6,quaternion:V.q,angularRate:V.wb,
     entryEnabled:!!E.entryBurn,intel:!!E.intel,brain:M.brain[0]||''
   };
   V.s=s;
   try{fn(s,c,V.mem)}catch(e){V.err=String(e.message||e)}
+  sync6DofFromPsi(V);
   if(V.mem.brainMsg && V.mem.brainMsg!==V.brainMsg){
     V.brainMsg=V.mem.brainMsg;
     M.brain=[V.mem.brainMsg].concat(M.brain).slice(0,3);
@@ -220,10 +260,10 @@ function stepV(M,V,E,fn){
   const SUB=2,h=DT/SUB;
   for(let sub=0;sub<SUB;sub++){
     const rr=Math.hypot(V.r[0],V.r[1])||R,up2=[V.r[0]/rr,V.r[1]/rr],ea2=[-up2[1],up2[0]],alt2=rr-R;
-    const pr2=Math.exp(-Math.max(alt2,0)/8500),rho2=1.225*pr2*E.dens,w2=windAt(alt2,M.t+sub*h,E,M.gustPh)+OMEGA*rr;
+    const atm2=stdAtmo(alt2,E.dens),pressureRatio2=cl(atm2.p/101325,0,1),rho2=atm2.rho,w2=windAt(alt2,M.t+sub*h,E,M.gustPh)+OMEGA*rr;
     const rv2=[V.v[0]-w2*ea2[0],V.v[1]-w2*ea2[1]],sp2=Math.hypot(rv2[0],rv2[1])||1e-6,u2=[rv2[0]/sp2,rv2[1]/sp2],q2=.5*rho2*sp2*sp2;
     const m2=V.dry+V.fuel+(isB?(M.sep?0:M.S.dry+M.S.fuel+PAY):PAY);
-    const Tp2=V.Tvac-(V.Tvac-V.Tsl)*pr2,Isp2=V.Iv-(V.Iv-V.Is)*pr2,T2=thr*eng*Tp2*engHealth;
+    const Tp2=V.Tvac-(V.Tvac-V.Tsl)*pressureRatio2,Isp2=V.Iv-(V.Iv-V.Is)*pressureRatio2,T2=thr*eng*Tp2*engHealth;
     const ax2=axisOf(V),c22=dot(ax2,u2)**2;
     const D2=q2*(6.5*c22+200*(1-c22));
     let n2=[-u2[1],u2[0]];
@@ -251,7 +291,7 @@ function stepV(M,V,E,fn){
     let msg;
     if(!isB)msg="Stage 2 fell back to Earth";
     else if(!M.sep)msg="ABORT: fell back with stage 2 attached";
-    else if(V.engFail&&M.brain[0].indexOf('DIVERT')===-1&&xx>20&&V.fuel<8000)msg="DIVERTED · OCEAN (engine out)";
+    else if(xx>20&&((V.mem&&V.mem.divert)||(V.engFail&&V.fuel<8000)))msg="DIVERTED · OCEAN (engine out)";
     else if(xx>20)msg="MISSED "+(landingMode==='rtls'?"LZ-1":"the ship")+": splashdown";
     else if(!V.legs)msg="CRASH: legs not deployed";
     else if(vv>6||h2>3||tl>6)msg="CRASH: too fast or tilted";
@@ -291,7 +331,13 @@ function step(M,E,fB,fS){
   if(M.t>1500)M.over=true;
   if(B.done&&(S.done||!S.live))M.over=true;
 }
-const compile=code=>new Function('"use strict";'+code+'\n;return typeof update==="function"?update:null')();
+/* Script compile with a name-based blocklist. Not a sandbox — see
+   loadBtn's confirm gate for the actual user-trust boundary. */
+const SCRIPT_BLOCKLIST=/\b(window|document|globalThis|self|top|parent|opener|frames|location|navigator|localStorage|sessionStorage|indexedDB|caches|fetch|XMLHttpRequest|WebSocket|importScripts|Worker|SharedWorker|ServiceWorker|postMessage|eval|Function|constructor|__proto__|prototype|process|require|import|history|screen|alert|confirm|prompt)\b/;
+const compile=code=>{
+  if(SCRIPT_BLOCKLIST.test(code))throw new Error("Script contains a blocked identifier (network/DOM/eval). Flight scripts must be pure math.");
+  return new Function('"use strict";'+code+'\n;return typeof update==="function"?update:null')();
+};
 /* Seeded, chunked batch: one flight per timer tick so the UI stays responsive; every run is replayable from its seed */
 function batch(fB,fS,n,done,tick){
   const rows=[];let i=0;
@@ -320,10 +366,14 @@ function update(s, c, mem) {
   const OM = s.omega, RS = s.R, Rr = RS + s.alt, MU = s.g * Rr * Rr, UPPER = 101000;
   const brain = (m) => { if (mem.brainMsg !== m) mem.brainMsg = m; };
   const prof = (h) => (0.35 + 1.1 * Math.exp(-Math.pow((h - 11000) / 6000, 2))) * Math.exp(-Math.max(0, h - 30000) / 20000);
+  // Same layered standard-atmosphere density law as the plant, with a bounded
+  // scenario multiplier estimated from the live sensor packet.
+  const rhoStd = (h) => { const z=cl(Math.max(0,h),0,120000),gp=6371000*z/(6371000+z),L=[[0,288.15,-.0065,101325],[11000,216.65,0,22632.06],[20000,216.65,.001,5474.889],[32000,228.65,.0028,868.0187],[47000,270.65,0,110.9063],[51000,270.65,-.0028,66.93887],[71000,214.65,-.002,3.95642],[84852,186.946,0,.3734]].reduce((a,x)=>gp>=x[0]?x:a,[0,288.15,-.0065,101325]),dh=gp-L[0],T=L[1]+L[2]*dh,p=Math.abs(L[2])<1e-12?L[3]*Math.exp(-9.80665*dh/(287.05287*T)):L[3]*Math.pow(T/L[1],-9.80665/(287.05287*L[2])); return Math.max(0,p/(287.05287*Math.max(T,120))); };
   const pNow = prof(s.alt), w0e = (s.alt < 60000 && pNow > 0.02) ? cl(s.wind / pNow, -45, 45) : 0;
-  const dEst = s.alt < 80000 ? cl(s.rho / (1.225 * Math.exp(-Math.max(s.alt, 0) / 8500)), 0.5, 1.6) : 1;
+  const dEst = cl(s.rho / Math.max(rhoStd(s.alt),1e-9), 0.5, 1.6);
+  const pressureStd = (h) => { const z=cl(Math.max(0,h),0,120000),gp=6371000*z/(6371000+z),L=[[0,288.15,-.0065,101325],[11000,216.65,0,22632.06],[20000,216.65,.001,5474.889],[32000,228.65,.0028,868.0187],[47000,270.65,0,110.9063],[51000,270.65,-.0028,66.93887],[71000,214.65,-.002,3.95642],[84852,186.946,0,.3734]].reduce((a,x)=>gp>=x[0]?x:a,[0,288.15,-.0065,101325]),dh=gp-L[0],T=L[1]+L[2]*dh; return Math.max(0,Math.abs(L[2])<1e-12?L[3]*Math.exp(-9.80665*dh/(287.05287*T)):L[3]*Math.pow(T/L[1],-9.80665/(287.05287*L[2]))); };
   const wEst = (h) => w0e * prof(h);
-  const rhoAt = (h) => 1.225 * Math.exp(-Math.max(h, 0) / 8500) * dEst;
+  const rhoAt = (h) => rhoStd(h) * dEst;
   const relT = s.vx - (s.wind + OM * Rr), relR = s.vy;
   const retro = Math.atan2(-relT, -relR) * 57.2958;           // nose against the airflow (engines-first)
   const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
@@ -437,8 +487,8 @@ function update(s, c, mem) {
     let h = s.alt, v = -s.vy, ut = relT, m = mass;
     const nEng = wantEng === 3 ? (s.engFail ? 2 : 3) : 1;
     for (let i = 0; i < 600 && v > 2.5 && h > 0; i++) {
-      const pr = Math.exp(-Math.max(h, 0) / 8500), T = Math.min(0.74 * (914000 - 69000 * pr) * nEng, s.maxTwr * m * s.g);
-      const sp = Math.hypot(v, ut) || 1, D = 0.5 * 1.225 * pr * dEst * sp * sp * 6.5;
+      const rhoL = rhoAt(h), pressureL = cl(pressureStd(h) / 101325, 0, 1), T = Math.min(0.74 * (914000 - 69000 * pressureL) * nEng, s.maxTwr * m * s.g);
+      const sp = Math.hypot(v, ut) || 1, D = 0.5 * rhoL * sp * sp * 6.5;
       v -= (T / m - s.g + D * v / sp / m) * 0.25; ut -= D * ut / sp / m * 0.25;
       h -= v * 0.25; m -= T / 2943 * 0.25;
     }
@@ -759,6 +809,7 @@ function render(W,H){
 }
 /* ===================== UI ===================== */
 const $=id=>document.getElementById(id),cv=$("cv");
+const escHtml=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 ctx=cv.getContext("2d");
 let M=mkM(),E={w:0,dens:1,gust:false,entryBurn:false,engineFail:true,intel:true},fB=null,fS=null,paused=true,acc=0,last=0,preset=0;
 const PRESETS=[160,1500,15000,200000,1000000,0],clampSpan=v=>cl(v,25,spanMax());
@@ -817,7 +868,7 @@ function setScriptTab(n){$("c0").hidden=n!==0;$("c1").hidden=n!==1;$("scriptB").
 $("scriptB").onclick=()=>setScriptTab(0);$("scriptS").onclick=()=>setScriptTab(1);$("resetScripts").onclick=loadScripts;
 $("resetBtn").onclick=()=>{M=mkM();paused=true;acc=0;$("launchBtn").textContent="▶";$("pauseBtn").textContent="▶";syncTargetUI()};
 $("saveBtn").onclick=()=>{
-  const data={mission:M,view,span,K,landingMode,wind:$("w").value,density:$("d").value,gust:$("g").checked,scripts:[$("c0").value,$("c1").value]};
+  const data={version:5,mission:M,view,span,K,landingMode,wind:$("w").value,density:$("d").value,gust:$("g").checked,scripts:[$("c0").value,$("c1").value]};
   const a=document.createElement("a"),u=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:"application/json"}));
   a.href=u;a.download="mission-lab-save.json";a.click();URL.revokeObjectURL(u);
 };
@@ -828,7 +879,16 @@ $("loadBtn").onclick=()=>{
     rd.onload=()=>{
       try{
         const d=JSON.parse(rd.result);if(!d.mission?.B||!d.mission?.S)throw Error("Invalid mission file");
-        M=d.mission;K=d.K||10;$("curveBtn").textContent="◠"+K;setView(cl(d.view||0,0,2));span=clampSpan(d.span||span);
+        if(d.version!==undefined&&d.version>5){
+          if(!confirm("This save was created by a newer version (v"+d.version+"). Load anyway?"))return;
+        }
+        if(d.scripts&&(d.scripts[0]!==PRE[0]||d.scripts[1]!==PRE[1])){
+          if(!confirm("This save contains custom flight scripts that will run in your browser. Only continue if you trust the source."))d.scripts=null;
+        }
+        M=d.mission;
+        if(M.B)M.B.err="";
+        if(M.S)M.S.err="";
+        K=d.K||10;$("curveBtn").textContent="◠"+K;setView(cl(d.view||0,0,2));span=clampSpan(d.span||span);
         $("w").value=d.wind??0;$("d").value=d.density??1;$("g").checked=!!d.gust;
         if(d.scripts){$("c0").value=d.scripts[0];$("c1").value=d.scripts[1]}
         if(d.landingMode){landingMode=d.landingMode;TARGET=landingMode==='rtls'?LZ:SHIP}
@@ -859,14 +919,25 @@ function updateHud(){
   if(M.B.err||M.S.err)$("log").textContent="Controller runtime error: "+(M.B.err||M.S.err);
   $("targetBtn").disabled=M.t>0.5&&!M.over;$("targetShip").disabled=$("targetRTLS").disabled=$("targetBtn").disabled;
   const brainEl=$("brainText");
-  if(brainEl)brainEl.innerHTML=(M.B.done?[M.B.done.msg+" · miss "+Math.round(M.B.done.dx)+" m"].concat(M.brain||[]):(M.brain||["Nominal"])).slice(0,2).map((x,i)=>i===0?(x.indexOf("FAILED")>=0||x.indexOf("DIVERT")>=0?'<span class="fail">'+x+'</span>':x):'<span style="color:#a9bacd">'+x+'</span>').join("<br>");
+  if(brainEl){
+    const lines=(M.B.done?[M.B.done.msg+" · miss "+Math.round(M.B.done.dx)+" m"].concat(M.brain||[]):(M.brain||["Nominal"])).slice(0,2);
+    brainEl.innerHTML=lines.map((x,i)=>{
+      const t=escHtml(x);
+      if(i===0)return(x.indexOf("FAILED")>=0||x.indexOf("DIVERT")>=0)?'<span class="fail">'+t+'</span>':t;
+      return '<span style="color:#a9bacd">'+t+'</span>';
+    }).join("<br>");
+  }
   const sum=$("summaryCard");
   if(sum){
     if(M.over&&M.B.done&&M.S.done){
       sum.style.display="block";
       $("summaryTitle").textContent=M.B.done.ok?"LANDED ✓":M.B.done.msg.toUpperCase();
       $("summaryTitle").style.color=M.B.done.ok?"#8ee3bd":"#ff8a8a";
-      $("summaryBody").innerHTML="Booster: "+M.B.done.msg+"<br>Miss: "+Math.round(M.B.done.dx)+" m · Vv "+(M.B.done.vv||0).toFixed(1)+" m/s · Hh "+(M.B.done.hh||0).toFixed(1)+" m/s<br>Stage 2: "+M.S.done.msg+"<br>Fuel left: Booster "+Math.round(M.B.fuel/B0*100)+"% · Stage 2 "+Math.round(M.S.fuel/S0*100)+"%<br>Brain: "+(M.brain||["Nominal"])[0];
+      const bm=escHtml(M.B.done.msg), sm=escHtml(M.S.done.msg), brn=escHtml((M.brain||["Nominal"])[0]);
+      const dx=Number.isFinite(M.B.done.dx)?Math.round(M.B.done.dx):0;
+      const vv=Number.isFinite(M.B.done.vv)?M.B.done.vv.toFixed(1):"0.0";
+      const hh=Number.isFinite(M.B.done.hh)?M.B.done.hh.toFixed(1):"0.0";
+      $("summaryBody").innerHTML="Booster: "+bm+"<br>Miss: "+dx+" m · Vv "+vv+" m/s · Hh "+hh+" m/s<br>Stage 2: "+sm+"<br>Fuel left: Booster "+Math.round(M.B.fuel/B0*100)+"% · Stage 2 "+Math.round(M.S.fuel/S0*100)+"%<br>Brain: "+brn;
     } else {
       sum.style.display="none";
     }

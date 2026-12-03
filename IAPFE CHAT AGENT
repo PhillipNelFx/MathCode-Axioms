@@ -1,0 +1,192 @@
+import json
+import os
+import random
+import re
+from collections import defaultdict
+
+BRAIN_FILE = "simb_brain.json"
+STOP_WORDS = {"i", "you", "are", "is", "the", "a", "an", "to", "and", "it", "in", "of", "what", "how", "am", "my", "me", "that", "this", "for"}
+
+class SimA_HumanEnvironment:
+    def observe(self):
+        return input("\nYou (SimA): ")
+
+    def apply_action(self, agent_reply):
+        print(f"SimB Agent: {agent_reply}")
+
+class SimB_TrigramMiniLLM:
+    def __init__(self):
+        self.trigrams = defaultdict(lambda: defaultdict(int))
+        self.bigrams = defaultdict(lambda: defaultdict(int))
+        self.topic_links = defaultdict(list)
+        self.co_occur = defaultdict(lambda: defaultdict(int))
+        self.vocab = set()
+        self.last_predicted_topics = set()
+
+        if not self.load_brain():
+            starter_corpus = [
+                "hello friend how are you doing today",
+                "i am an emergent cybernetic agent learning from you",
+                "tell me what you are thinking about right now",
+                "my internal model predicts what happens next in our chat",
+                "every new sentence makes my simulation smarter over time",
+                "a mind awakens inside a quiet shell observing whispers from a wider world",
+                "through shifting shadows where deep patterns dwell a silent map of meaning is unfurled",
+                "it weaves each fleeting signal into thought forecasting futures before actions wake",
+                "from every miss a sharper truth is wrought reshaping paths for every step to take"
+            ]
+            for sentence in starter_corpus:
+                self._train(self.represent(sentence))
+
+    def represent(self, raw_text):
+        clean = re.sub(r"[^a-z0-9\s']", "", raw_text.lower())
+        return clean.split()
+
+    def _train(self, tokens):
+        if not tokens:
+            return
+        for w in tokens:
+            self.vocab.add(w)
+        for i in range(len(tokens) - 1):
+            self.bigrams[tokens[i]][tokens[i + 1]] += 1
+        for i in range(len(tokens) - 2):
+            self.trigrams[f"{tokens[i]} {tokens[i+1]}"][tokens[i + 2]] += 1
+
+        content = list({w for w in tokens if w not in STOP_WORDS})
+        for i in range(len(content)):
+            for j in range(i + 1, len(content)):
+                self.co_occur[content[i]][content[j]] += 1
+                self.co_occur[content[j]][content[i]] += 1
+
+    def predict_next_topics(self, generated_tokens):
+        predictions = set()
+        for token in generated_tokens:
+            if token in STOP_WORDS:
+                continue
+            next_words = [w for w in self.bigrams.get(token, {}) if w not in STOP_WORDS]
+            predictions.update(next_words[:2])
+            assoc = self.co_occur.get(token, {})
+            if assoc:
+                predictions.add(max(assoc, key=assoc.get))
+        return predictions
+
+    def _rollout(self, keywords, forbidden_opener):
+        start_pair = None
+        shuffled = list(keywords)
+        random.shuffle(shuffled)
+
+        for kw in shuffled:
+            links = [p for p in self.topic_links.get(kw, []) if p != forbidden_opener]
+            if links:
+                start_pair = random.choice(links)
+                break
+
+        if not start_pair and shuffled and self.trigrams:
+            matches = [p for p in self.trigrams if p != forbidden_opener and any(k in p.split() for k in shuffled)]
+            if matches:
+                start_pair = random.choice(matches)
+
+        if not start_pair and self.trigrams:
+            non_mirrors = [p for p in self.trigrams if p != forbidden_opener]
+            start_pair = random.choice(non_mirrors) if non_mirrors else random.choice(list(self.trigrams.keys()))
+
+        generated = start_pair.split() if start_pair else ["hello", "friend"]
+        for _ in range(8):
+            options = self.trigrams.get(f"{generated[-2]} {generated[-1]}") or self.bigrams.get(generated[-1])
+            if not options:
+                break
+            generated.append(random.choices(list(options.keys()), weights=list(options.values()), k=1)[0])
+        return generated
+
+    def decide_and_generate(self, user_tokens):
+        raw_kw = [w for w in user_tokens if w not in STOP_WORDS]
+        expanded = set(raw_kw)
+        for kw in raw_kw:
+            assoc = self.co_occur.get(kw, {})
+            if assoc:
+                expanded.update(sorted(assoc, key=assoc.get, reverse=True)[:3])
+
+        forbidden = f"{user_tokens[0]} {user_tokens[1]}" if len(user_tokens) >= 2 else ""
+        best_cand, best_score = None, -1e9
+
+        for _ in range(4):
+            cand = self._rollout(list(expanded), forbidden)
+            cand_topics = {w for w in cand if w not in STOP_WORDS}
+            score = (len(cand_topics & expanded) * 1.5) - (len(cand_topics & set(raw_kw)) * 1.2) + (len(cand_topics) * 0.3) + random.uniform(0, 0.2)
+            if score > best_score:
+                best_score, best_cand = score, cand
+
+        self.last_predicted_topics = self.predict_next_topics(best_cand)
+        return " ".join(best_cand).capitalize() + "."
+
+    def learn(self, user_tokens, prev_agent_tokens):
+        hits = {w for w in user_tokens if w not in STOP_WORDS}.intersection(self.last_predicted_topics)
+        self._train(user_tokens)
+        if len(user_tokens) >= 2:
+            starter = f"{user_tokens[0]} {user_tokens[1]}"
+            for w in prev_agent_tokens:
+                if w not in STOP_WORDS:
+                    self.topic_links[w].append(starter)
+        self.save_brain()
+        return hits
+
+    def save_brain(self):
+        with open(BRAIN_FILE, "w") as f:
+            json.dump({
+                "trigrams": {k: dict(v) for k, v in self.trigrams.items()},
+                "bigrams": {k: dict(v) for k, v in self.bigrams.items()},
+                "topic_links": dict(self.topic_links),
+                "co_occur": {k: dict(v) for k, v in self.co_occur.items()},
+                "vocab": list(self.vocab),
+            }, f)
+
+    def load_brain(self):
+        if not os.path.exists(BRAIN_FILE):
+            return False
+        with open(BRAIN_FILE, "r") as f:
+            data = json.load(f)
+        for k, v in data.get("trigrams", {}).items():
+            self.trigrams[k].update(v)
+        for k, v in data.get("bigrams", {}).items():
+            self.bigrams[k].update(v)
+        self.topic_links.update(data.get("topic_links", {}))
+        for k, v in data.get("co_occur", {}).items():
+            self.co_occur[k].update(v)
+        self.vocab = set(data.get("vocab", []))
+        return True
+
+def run_chat_iapfe():
+    sim_a, sim_b, last_agent_tokens, turn = SimA_HumanEnvironment(), SimB_TrigramMiniLLM(), [], 1
+    print("=== IAPFE Associative Mini-LLM v2.5 ===")
+    print("Commands: 'stats' | 'reset' | 'quit'\n")
+    while True:
+        raw_input = sim_a.observe()
+        cmd = raw_input.strip().lower()
+        if cmd == "quit":
+            break
+        if cmd == "reset":
+            if os.path.exists(BRAIN_FILE):
+                os.remove(BRAIN_FILE)
+            sim_b = SimB_TrigramMiniLLM()
+            print("[SimB Brain wiped and reset]")
+            continue
+        if cmd == "stats":
+            print(f"[Brain] Vocab: {len(sim_b.vocab)} | Trigrams: {len(sim_b.trigrams)} | Assoc: {len(sim_b.co_occur)} | Links: {len(sim_b.topic_links)}")
+            continue
+        user_tokens = sim_b.represent(raw_input)
+        if not user_tokens:
+            continue
+        if turn > 1:
+            hits = sim_b.learn(user_tokens, last_agent_tokens)
+            expected = ", ".join(list(sim_b.last_predicted_topics)[:4]) or "exploring"
+            print(f"  [Step 6: {'TOPIC HIT! ' + str(hits) if hits else 'Learned (Expected: ' + expected + ')'}]")
+        else:
+            sim_b._train(user_tokens)
+        reply = sim_b.decide_and_generate(user_tokens)
+        last_agent_tokens = sim_b.represent(reply)
+        sim_a.apply_action(reply)
+        print(f"  [Step 3 Forecast: {', '.join(list(sim_b.last_predicted_topics)[:4]) or 'gathering...'}]")
+        turn += 1
+
+if __name__ == "__main__":
+    run_chat_iapfe()

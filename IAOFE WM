@@ -1,0 +1,118 @@
+import random
+from collections import defaultdict
+
+# ==========================================
+# SimA: The External Environment (Dynamic World)
+# ==========================================
+class SimA_Environment:
+    def __init__(self):
+        self.states = ["hungry", "searching", "eating", "full", "sleeping"]
+        self.current_state = "hungry"
+
+    def observe(self):
+        # Step 1: Perception (Sensor reading from SimA)
+        return self.current_state
+
+    def step(self, action):
+        # Step 5: Action changes SimA dynamically
+        transitions = {
+            ("hungry", "look_for_food"): "searching",
+            ("hungry", "rest"): "hungry",
+            ("searching", "grab_apple"): "eating",
+            ("searching", "rest"): "hungry",
+            ("eating", "digest"): "full",
+            ("full", "rest"): "sleeping",
+            ("sleeping", "wake_up"): "hungry",
+        }
+        # Default fallback if action doesn't fit current state
+        self.current_state = transitions.get((self.current_state, action), self.current_state)
+        return self.current_state
+
+
+# ==========================================
+# SimB: The Agent's Internal World-Model & Mini-LLM
+# ==========================================
+class SimB_IAPFE_Agent:
+    def __init__(self, actions):
+        self.actions = actions
+        # Internal model memory: maps (state, action) -> counts of observed next states
+        self.world_model = defaultdict(lambda: defaultdict(int))
+        self.goal = "sleeping"
+
+    def represent(self, raw_observation):
+        # Step 2: Representation (Compress raw input to relevant state token)
+        return raw_observation.strip().lower()
+
+    def predict(self, state, action):
+        # Step 3: Prediction (Simulate outcome inside SimB)
+        outcomes = self.world_model[(state, action)]
+        if not outcomes:
+            return "unknown"
+        # Pick the most probable next state learned so far
+        return max(outcomes, key=outcomes.get)
+
+    def decide(self, current_state):
+        # Step 4: Decision (Simulate all actions in SimB to reach goal)
+        unknown_actions = []
+        progress_actions = []
+
+        for action in self.actions:
+            predicted_next = self.predict(current_state, action)
+            # 1. If we know an action reaches the goal, take it immediately
+            if predicted_next == self.goal:
+                return action
+            # 2. Track actions not yet tested in this state (Curiosity)
+            if predicted_next == "unknown":
+                unknown_actions.append(action)
+            # 3. Track actions known to move forward to a new state
+            elif predicted_next != current_state:
+                progress_actions.append(action)
+
+        # Prioritize exploring unknown possibilities before repeating dead-ends
+        if unknown_actions:
+            return random.choice(unknown_actions)
+        if progress_actions:
+            return random.choice(progress_actions)
+        return random.choice(self.actions)
+
+    def learn(self, state, action, predicted_state, actual_state):
+        # Step 6: Learning (Update SimB based on prediction error)
+        self.world_model[(state, action)][actual_state] += 1
+        return predicted_state == actual_state
+
+
+# ==========================================
+# Main Emergent Loop (SimB nested inside SimA)
+# ==========================================
+def run_iapfe():
+    env = SimA_Environment()
+    actions = ["look_for_food", "grab_apple", "digest", "rest", "wake_up"]
+    agent = SimB_IAPFE_Agent(actions)
+
+    print("=== IAPFE Nested Simulation Started (Goal: reach 'sleeping') ===\n")
+
+    for cycle in range(1, 26):
+        # 1. Perception & 2. Representation
+        raw_obs = env.observe()
+        state = agent.represent(raw_obs)
+
+        # 3. Prediction & 4. Decision (Mental sandbox inside SimB)
+        chosen_action = agent.decide(state)
+        predicted_next = agent.predict(state, chosen_action)
+
+        # 5. Action (Execute in SimA)
+        actual_next = env.step(chosen_action)
+
+        # 6. Learning (Compare SimB prediction vs SimA reality)
+        accurate = agent.learn(state, chosen_action, predicted_next, actual_next)
+        status = "MATCH" if accurate else "UPDATED MODEL"
+
+        print(f"Cycle {cycle:02d} | State: {state:<9} | Act: {chosen_action:<13} "
+              f"| Pred: {predicted_next:<9} -> Real: {actual_next:<9} [{status}]")
+
+        if actual_next == agent.goal:
+            print(f"\n>>> Goal '{agent.goal}' achieved on Cycle {cycle}! <<<\n")
+
+
+if __name__ == "__main__":
+    run_iapfe()

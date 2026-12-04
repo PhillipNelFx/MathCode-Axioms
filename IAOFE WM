@@ -1,848 +1,552 @@
-
 import random
-from collections import defaultdict, deque
+import math
+from collections import defaultdict, Counter
+from typing import Dict, Tuple, List, Set, Any, Optional
 
 # ==========================================================
-# IAPFE NESTED SIMULATION v2.2
-# EXPANDED AUTONOMOUS ENVIRONMENTAL DISCOVERY
+# IAPFE NESTED SIMULATION v3.0
+# GENERALIZABLE WORLD MODEL + CAUSAL EFFECT LEARNING
 #
-# Pure Python | Pydroid 3
+# Pure Python | Compatible with Pydroid 3
 #
-# SimA = External environment / ground truth
-# SimB = Independent internal world model
-#
-# SimB receives NO:
-# - Resource inventory
-# - Resource quantities
-# - Resource category list
-# - Resource distribution
-# - Remaining resource count
-# - Hidden environment rules
-#
-# Experimental configuration:
-# 6 hidden resource categories
-# 3 units per category
-# 18 total hidden units
-# 500 maximum cycles
+# Core mathematical foundations:
+# 1. Laplace-smoothed empirical transition estimation
+# 2. Feature-based state representation
+# 3. Object-centric + environmental causal effect learning
+# 4. Entropy-driven exploration
+# 5. Strict SimA / SimB information boundary
 # ==========================================================
 
 
 # ==========================================================
-# SIMA: EXTERNAL ENVIRONMENT
+# UTILITY: Laplace-smoothed probability + entropy
+# ==========================================================
+
+def laplace_probs(counts: Counter, alpha: float = 1.0) -> Dict[Any, float]:
+    """Return smoothed probabilities using Laplace (add-alpha) smoothing."""
+    total = sum(counts.values())
+    n_outcomes = len(counts) if counts else 1
+    denom = total + alpha * n_outcomes
+    if denom == 0:
+        return {}
+    return {k: (v + alpha) / denom for k, v in counts.items()}
+
+
+def shannon_entropy(probs: Dict[Any, float]) -> float:
+    """Standard Shannon entropy in bits."""
+    h = 0.0
+    for p in probs.values():
+        if p > 0:
+            h -= p * math.log2(p)
+    return h
+
+
+# ==========================================================
+# SIMA: EXTERNAL ENVIRONMENT (PRIVATE GROUND TRUTH)
 # ==========================================================
 
 class SimA_Environment:
 
-    def __init__(self, seed=7):
-
+    def __init__(self, seed: int = 7, domain: str = "farming"):
         self.rng = random.Random(seed)
+        self.domain = domain
 
-        self.current_state = "hungry"
+        # ---------- Private resources ----------
+        self.fruit_stock = 3
+        self.water_stock = 8
+        self.seed_stock = 0
 
-        # PRIVATE INVENTORY.
-        # SimB never receives this dictionary.
+        self.private_inventory = Counter()
 
-        self.resources = {
-            "apple": 3,
-            "pear": 3,
-            "banana": 3,
-            "orange": 3,
-            "strawberry": 3,
-            "mango": 3
-        }
+        # ---------- Needs ----------
+        self.hunger = 3
+        self.thirst = 0
 
-        self.initial_resources = dict(self.resources)
-
-        # Create a hidden pool containing individual units.
-        # Shuffle it so resource discovery is not predetermined.
-
-        self.resource_pool = []
-
-        for resource, quantity in self.resources.items():
-
-            for _ in range(quantity):
-
-                self.resource_pool.append(resource)
-
-        self.rng.shuffle(self.resource_pool)
-
-        # Hidden completion requirement.
-        # All 18 units must be consumed before FULL.
-
-        self.meals_remaining = len(self.resource_pool)
-
-        self.total_consumed = defaultdict(int)
+        # ---------- Plot / environment state ----------
+        self.plot_seeded = False
+        self.plot_watered = False
+        self.growth_stage = 0
+        self.fruiting = False
+        self.searched = False
 
         self.step_count = 0
+        self.events: List[str] = []
 
-    # ------------------------------------------------------
-    # PERCEPTION
-    # ------------------------------------------------------
+        # Audit counters
+        self.fruit_consumed = 0
+        self.water_consumed = 0
+        self.seeds_created = 0
+        self.seeds_planted = 0
+        self.successful_growth = 0
 
-    def observe(self):
+    # --------------------------------------------------
+    # Private helper representations
+    # --------------------------------------------------
 
-        # Only the current environmental state is exposed.
+    def _need_features(self) -> Tuple[str, ...]:
+        needs = []
+        if self.hunger >= 3:
+            needs.append("hungry")
+        if self.thirst >= 3:
+            needs.append("thirsty")
+        if not needs:
+            needs.append("stable")
+        return tuple(sorted(needs))
 
-        return self.current_state
+    def _plot_feature(self) -> str:
+        if self.fruiting:
+            return "fruiting"
+        if self.growth_stage >= 1:
+            return "sprout"
+        if self.plot_seeded and self.plot_watered:
+            return "wet_seeded_soil"
+        if self.plot_seeded:
+            return "seeded_soil"
+        if self.plot_watered:
+            return "wet_soil"
+        return "bare_soil"
 
-    # ------------------------------------------------------
-    # ENVIRONMENTAL TRANSITION
-    # ------------------------------------------------------
+    def _visible_objects(self) -> Tuple[str, ...]:
+        if not self.searched:
+            return ()
+        visible = ["soil"]
+        if self.fruit_stock > 0:
+            visible.append("fruit")
+        if self.water_stock > 0:
+            visible.append("water")
+        return tuple(sorted(visible))
 
-    def step(self, action):
+    # --------------------------------------------------
+    # Public perception interface (only this is visible)
+    # --------------------------------------------------
 
+    def observe(self) -> Dict[str, Any]:
+        return {
+            "needs": self._need_features(),
+            "visible": self._visible_objects(),
+            "plot": self._plot_feature(),
+            "events": tuple(self.events)
+        }
+
+    # --------------------------------------------------
+    # Action execution (private causal rules live here)
+    # --------------------------------------------------
+
+    def step(self, action: Tuple) -> Dict[str, Any]:
         self.step_count += 1
+        self.events = []
 
-        # ----------------------------------------------
-        # HUNGRY
-        # ----------------------------------------------
+        verb = action[0]
+        obj = action[1] if len(action) > 1 else None
+        target = action[2] if len(action) > 2 else None
 
-        if self.current_state == "hungry":
+        # SEARCH
+        if verb == "search":
+            self.searched = True
+            self.events.append("searched")
 
-            if action == "look_for_food":
+        # COLLECT
+        elif verb == "collect":
+            if obj == "fruit" and self.fruit_stock > 0:
+                self.fruit_stock -= 1
+                self.private_inventory["fruit"] += 1
+                self.events.append("acquired:fruit")
+            elif obj == "water" and self.water_stock > 0:
+                self.water_stock -= 1
+                self.private_inventory["water"] += 1
+                self.events.append("acquired:water")
+            else:
+                self.events.append("no_effect")
 
-                self.current_state = "searching"
-
-        # ----------------------------------------------
-        # SEARCHING
-        # ----------------------------------------------
-
-        elif self.current_state == "searching":
-
-            if action == "rest":
-
-                self.current_state = "hungry"
-
-            elif action == "grab_apple":
-
-                # IMPORTANT:
-                # grab_apple is retained from v2.1 as a
-                # legacy collection-action identifier.
-                #
-                # It now operates as a generic collection
-                # actuator inside SimA.
-                #
-                # SimB does not receive the resource pool.
-
-                if self.resource_pool:
-
-                    resource = self.resource_pool.pop()
-
-                    self.resources[resource] -= 1
-
-                    self.total_consumed[resource] += 1
-
-                    self.current_state = (
-                        "eating_" + resource
-                    )
-
+        # CONSUME
+        elif verb == "consume":
+            if self.private_inventory[obj] > 0:
+                self.private_inventory[obj] -= 1
+                if obj == "fruit":
+                    self.hunger = max(0, self.hunger - 4)
+                    # Hidden causal rule: fruit → seed
+                    self.seed_stock += 1
+                    self.seeds_created += 1
+                    self.events.append("consumed:fruit")
+                    self.events.append("acquired:seed")
+                elif obj == "water":
+                    self.thirst = max(0, self.thirst - 4)
+                    self.water_consumed += 1
+                    self.events.append("consumed:water")
                 else:
+                    self.events.append("no_effect")
+            else:
+                self.events.append("no_effect")
 
-                    # No resources remain.
-
-                    self.current_state = "searching"
-
-        # ----------------------------------------------
-        # EATING ANY DISCOVERED RESOURCE
-        # ----------------------------------------------
-
-        elif self.current_state.startswith("eating_"):
-
-            if action == "digest":
-
-                self.meals_remaining -= 1
-
-                if self.meals_remaining <= 0:
-
-                    self.current_state = "full"
-
+        # USE object on target
+        elif verb == "use":
+            if obj == "seed" and target == "soil":
+                if self.seed_stock > 0 and not self.plot_seeded:
+                    self.seed_stock -= 1
+                    self.plot_seeded = True
+                    self.seeds_planted += 1
+                    self.events.append("used:seed")
+                    self.events.append("plot_changed")
                 else:
+                    self.events.append("no_effect")
+            elif obj == "water" and target == "soil":
+                if self.private_inventory["water"] > 0:
+                    self.private_inventory["water"] -= 1
+                    self.plot_watered = True
+                    self.events.append("used:water")
+                    self.events.append("plot_changed")
+                else:
+                    self.events.append("no_effect")
+            else:
+                self.events.append("no_effect")
 
-                    self.current_state = "hungry"
+        # WAIT (growth)
+        elif verb == "wait":
+            if self.plot_seeded and self.plot_watered:
+                self.growth_stage += 1
+                self.events.append("growth_progress")
+                if self.growth_stage >= 2:
+                    self.fruiting = True
+                    self.fruit_stock += 2
+                    self.successful_growth += 1
+                    self.events.append("new_fruit_visible")
+            else:
+                self.events.append("no_growth")
 
-        # ----------------------------------------------
-        # FULL
-        # ----------------------------------------------
+        # REST
+        elif verb == "rest":
+            self.events.append("rested")
 
-        elif self.current_state == "full":
+        else:
+            self.events.append("invalid_action")
 
-            if action == "rest":
+        # Natural need progression
+        self.hunger = min(6, self.hunger + 1)
+        self.thirst = min(6, self.thirst + 1)
 
-                self.current_state = "sleeping"
+        return self.observe()
 
-        # ----------------------------------------------
-        # SLEEPING
-        # ----------------------------------------------
-
-        elif self.current_state == "sleeping":
-
-            if action == "wake_up":
-
-                self.current_state = "hungry"
-
-        return self.current_state
+    def audit(self) -> Dict[str, Any]:
+        return {
+            "fruit_remaining": self.fruit_stock,
+            "water_remaining": self.water_stock,
+            "seed_stock": self.seed_stock,
+            "private_inventory": dict(self.private_inventory),
+            "fruit_consumed": self.fruit_consumed,
+            "water_consumed": self.water_consumed,
+            "seeds_created": self.seeds_created,
+            "seeds_planted": self.seeds_planted,
+            "successful_growth": self.successful_growth,
+            "plot_seeded": self.plot_seeded,
+            "plot_watered": self.plot_watered,
+            "growth_stage": self.growth_stage,
+            "step_count": self.step_count
+        }
 
 
 # ==========================================================
-# SIMB: INTERNAL WORLD MODEL
+# SIMB: INDEPENDENT LEARNER (v3)
 # ==========================================================
 
 class SimB_IAPFE_Agent:
 
-    def __init__(self, actions, seed=8):
-
-        self.actions = actions
-
+    def __init__(self, seed: int = 8, alpha: float = 1.0):
         self.rng = random.Random(seed)
+        self.alpha = alpha  # Laplace smoothing strength
 
-        # ----------------------------------------------
-        # EMPTY INITIAL WORLD MODEL
-        # ----------------------------------------------
+        # ---------- Core models ----------
+        # (state_features, action) → Counter of next_state_features
+        self.transition_model: Dict[Tuple, Counter] = defaultdict(Counter)
 
-        self.world_model = defaultdict(
-            lambda: defaultdict(int)
-        )
+        # Object-centric effect model:
+        # action → Counter of observed events / effects
+        self.effect_model: Dict[Tuple, Counter] = defaultdict(Counter)
 
-        # ----------------------------------------------
-        # PREDICTION STATISTICS
-        # ----------------------------------------------
+        # Plot-specific causal observations
+        self.plot_effects: Counter = Counter()
 
+        # ---------- Agent's own beliefs ----------
+        self.believed_inventory = Counter()
+        self.known_objects: Set[str] = set()
+
+        # ---------- Statistics ----------
+        self.action_trials = Counter()
+        self.discovery_events = []
         self.total_predictions = 0
-
         self.correct_predictions = 0
-
         self.prediction_errors = 0
-
-        # Track mismatched transitions.
-        # Diagnostic only: does NOT permanently blacklist
-        # an action.
-
-        self.state_failures = defaultdict(int)
-
-        # ----------------------------------------------
-        # RETRY MECHANISM
-        # ----------------------------------------------
-
-        self.pending_retry = None
-
-        # ----------------------------------------------
-        # GOAL
-        # ----------------------------------------------
-
-        self.goal = "sleeping"
-
-        # ----------------------------------------------
-        # LEARNING STATISTICS
-        # ----------------------------------------------
-
         self.replans = 0
 
-        self.discovery_events = []
+        self.goal = "fruiting"
 
-        # Telemetry only.
-        # These are states SimB has actually observed.
+    # --------------------------------------------------
+    # Feature-based state representation
+    # --------------------------------------------------
 
-        self.observed_states = {"hungry"}
-
-    # ======================================================
-    # STEP 1: REPRESENTATION
-    # ======================================================
-
-    def represent(self, raw_observation):
-
-        return raw_observation.strip().lower()
-
-    # ======================================================
-    # STEP 2: PREDICTION
-    # ======================================================
-
-    def predict(self, state, action):
-
-        outcomes = self.world_model[(state, action)]
-
-        if not outcomes:
-
-            return "unknown"
-
-        return max(
-            outcomes,
-            key=outcomes.get
+    def represent(self, observation: Dict) -> Tuple:
+        """Turn raw observation into a hashable feature tuple."""
+        self.known_objects.update(observation["visible"])
+        return (
+            observation["needs"],
+            observation["visible"],
+            observation["plot"]
         )
 
-    # ======================================================
-    # STEP 3: INTERNAL PLANNING
-    # ======================================================
+    def state_text(self, state: Tuple) -> str:
+        needs, visible, plot = state
+        vis = ",".join(visible) if visible else "none"
+        return f"{'+'.join(needs)}|{vis}|{plot}"
 
-    def find_known_route(self, start):
+    def action_text(self, action: Tuple) -> str:
+        if len(action) == 1:
+            return action[0]
+        if len(action) == 2:
+            return f"{action[0]}:{action[1]}"
+        return f"{action[0]}:{action[1]}->{action[2]}"
 
-        """
-        Search the learned transition graph.
+    # --------------------------------------------------
+    # Prediction with Laplace smoothing
+    # --------------------------------------------------
 
-        Only SimB's accumulated observations are used.
-
-        The most frequently observed outcome is used
-        as the representative transition.
-
-        IMPORTANT:
-        A prediction error does not permanently eliminate
-        an action from future exploration.
-
-        Multiple legitimate outcomes can exist for the
-        same state-action pair.
-        """
-
-        queue = deque([(start, [])])
-
-        visited = {start}
-
-        while queue:
-
-            current, path = queue.popleft()
-
-            if current == self.goal:
-
-                return path
-
-            for action in self.actions:
-
-                outcomes = self.world_model.get(
-                    (current, action)
-                )
-
-                if not outcomes:
-
-                    continue
-
-                next_state = max(
-                    outcomes,
-                    key=outcomes.get
-                )
-
-                if next_state == current:
-
-                    continue
-
-                if next_state == "unknown":
-
-                    continue
-
-                if next_state not in visited:
-
-                    visited.add(next_state)
-
-                    queue.append((
-                        next_state,
-                        path + [action]
-                    ))
-
-        return None
-
-    # ======================================================
-    # STEP 4: DECISION
-    # ======================================================
-
-    def decide(self, current_state):
-
-        # ----------------------------------------------
-        # 1. RETRY AFTER A NO-CHANGE PREDICTION ERROR
-        # ----------------------------------------------
-
-        if self.pending_retry is not None:
-
-            retry_state, retry_action = self.pending_retry
-
-            self.pending_retry = None
-
-            if retry_state == current_state:
-
-                self.replans += 1
-
-                return retry_action
-
-        # ----------------------------------------------
-        # 2. SEARCH FOR A KNOWN ROUTE
-        # ----------------------------------------------
-
-        known_route = self.find_known_route(
-            current_state
-        )
-
-        if known_route:
-
-            return known_route[0]
-
-        # ----------------------------------------------
-        # 3. IDENTIFY UNEXPLORED ACTIONS
-        # ----------------------------------------------
-
-        unknown_actions = []
-
-        progress_actions = []
-
-        for action in self.actions:
-
-            predicted = self.predict(
-                current_state,
-                action
-            )
-
-            if predicted == "unknown":
-
-                unknown_actions.append(action)
-
-            elif predicted != current_state:
-
-                # Do not permanently exclude an action
-                # just because an earlier prediction failed.
-
-                progress_actions.append(action)
-
-        # ----------------------------------------------
-        # 4. EXPLORE UNKNOWN ACTIONS
-        # ----------------------------------------------
-
-        if unknown_actions:
-
-            return self.rng.choice(
-                unknown_actions
-            )
-
-        # ----------------------------------------------
-        # 5. EXPLORE KNOWN STATE-CHANGING ACTIONS
-        # ----------------------------------------------
-
-        if progress_actions:
-
-            return self.rng.choice(
-                progress_actions
-            )
-
-        # ----------------------------------------------
-        # 6. FALLBACK EXPLORATION
-        # ----------------------------------------------
-
-        return self.rng.choice(
-            self.actions
-        )
-
-    # ======================================================
-    # STEP 5: LEARNING
-    # ======================================================
-
-    def learn(
-        self,
-        state,
-        action,
-        predicted_state,
-        actual_state
-    ):
-
+    def predict(self, state: Tuple, action: Tuple) -> Any:
         key = (state, action)
+        counts = self.transition_model[key]
+        if not counts:
+            return "unknown"
+        probs = laplace_probs(counts, self.alpha)
+        # MAP under smoothed distribution
+        return max(probs, key=probs.get)
 
-        previous_total = sum(
-            self.world_model[key].values()
-        )
+    def entropy(self, state: Tuple, action: Tuple) -> float:
+        key = (state, action)
+        counts = self.transition_model[key]
+        if not counts:
+            return 999.0  # maximal uncertainty
+        probs = laplace_probs(counts, self.alpha)
+        return shannon_entropy(probs)
 
-        # ----------------------------------------------
-        # UPDATE WORLD MODEL
-        # ----------------------------------------------
+    # --------------------------------------------------
+    # Action generation (compositional)
+    # --------------------------------------------------
 
-        self.world_model[key][actual_state] += 1
+    def available_actions(self, observation: Dict) -> List[Tuple]:
+        actions = [("search",), ("wait",), ("rest",)]
 
-        # ----------------------------------------------
-        # RECORD OBSERVED STATE
-        # ----------------------------------------------
+        visible = list(observation["visible"])
 
-        self.observed_states.add(actual_state)
+        for obj in visible:
+            actions.append(("collect", obj))
 
-        # ----------------------------------------------
-        # RECORD FIRST-TIME TRANSITION DISCOVERY
-        # ----------------------------------------------
+        for obj, qty in self.believed_inventory.items():
+            if qty > 0:
+                actions.append(("consume", obj))
+                for target in visible:
+                    actions.append(("use", obj, target))
+
+        # Deduplicate while preserving order
+        return list(dict.fromkeys(actions))
+
+    # --------------------------------------------------
+    # Decision: uncertainty + least-tried hybrid
+    # --------------------------------------------------
+
+    def decide(self, state: Tuple, observation: Dict) -> Tuple:
+        actions = self.available_actions(observation)
+        if not actions:
+            return ("wait",)
+
+        # Score = entropy (encourage information gain) + small least-tried bonus
+        scores = []
+        for a in actions:
+            ent = self.entropy(state, a)
+            trials = self.action_trials[(state, a)]
+            # Prefer high entropy, then low trial count
+            score = ent + 1.0 / (1 + trials)
+            scores.append((score, a))
+
+        # Softmax-like selection among top candidates for some stochasticity
+        scores.sort(reverse=True)
+        top_k = scores[:max(3, len(scores) // 3)]
+        chosen = self.rng.choice([a for _, a in top_k])
+
+        self.action_trials[(state, chosen)] += 1
+        return chosen
+
+    # --------------------------------------------------
+    # Learning
+    # --------------------------------------------------
+
+    def learn(self, old_state: Tuple, action: Tuple,
+              predicted: Any, new_observation: Dict) -> Tuple[Tuple, bool]:
+
+        new_state = self.represent(new_observation)
+        key = (old_state, action)
+
+        previous_total = sum(self.transition_model[key].values())
+        self.transition_model[key][new_state] += 1
 
         if previous_total == 0:
+            self.discovery_events.append((old_state, action, new_state))
 
-            self.discovery_events.append((
-                state,
-                action,
-                actual_state
-            ))
+        # Event-driven inventory + effect learning
+        for event in new_observation["events"]:
+            self.effect_model[action][event] += 1
 
-        # ----------------------------------------------
-        # EVALUATE PREDICTION
-        # ----------------------------------------------
+            if event.startswith("acquired:"):
+                obj = event.split(":", 1)[1]
+                self.believed_inventory[obj] += 1
+                self.known_objects.add(obj)
+            elif event.startswith("consumed:"):
+                obj = event.split(":", 1)[1]
+                self.believed_inventory[obj] = max(0, self.believed_inventory[obj] - 1)
+            elif event.startswith("used:"):
+                obj = event.split(":", 1)[1]
+                self.believed_inventory[obj] = max(0, self.believed_inventory[obj] - 1)
 
-        accurate = predicted_state == actual_state
+        # Plot causal tracking
+        old_plot = old_state[2]
+        new_plot = new_state[2]
+        if old_plot != new_plot:
+            self.plot_effects[(old_plot, action, new_plot)] += 1
 
-        if predicted_state != "unknown":
-
+        # Prediction evaluation
+        accurate = (predicted == new_state)
+        if predicted != "unknown":
             self.total_predictions += 1
-
             if accurate:
-
                 self.correct_predictions += 1
-
             else:
-
                 self.prediction_errors += 1
+                self.replans += 1
 
-                self.state_failures[key] += 1
+        return new_state, accurate
 
-                # A generic retry is scheduled only when
-                # the environment did not change state.
-
-                if actual_state == state:
-
-                    self.pending_retry = (
-                        state,
-                        action
-                    )
-
-        return accurate
-
-    # ======================================================
-    # STEP 6: MODEL INSPECTION
-    # ======================================================
+    # --------------------------------------------------
+    # Inspection
+    # --------------------------------------------------
 
     def inspect_model(self):
+        print("\n==============================================")
+        print("SIMB TRANSITION MODEL (Laplace-smoothed view)")
+        print("==============================================")
 
-        print("\n==========================================")
-        print("SIMB INTERNAL WORLD MODEL")
-        print("==========================================")
-
-        for (state, action), outcomes in sorted(
-            self.world_model.items()
+        for (state, action), counts in sorted(
+            self.transition_model.items(),
+            key=lambda item: (self.state_text(item[0][0]), self.action_text(item[0][1]))
         ):
+            probs = laplace_probs(counts, self.alpha)
+            top = sorted(probs.items(), key=lambda x: -x[1])[:3]
+            top_str = ", ".join(f"{self.state_text(s)}:{p:.2f}" for s, p in top)
+            print(f"{self.state_text(state)} + {self.action_text(action)} → [{top_str}]")
 
-            if not outcomes:
+        print("\n==============================================")
+        print("OBJECT / ACTION EFFECT MODEL")
+        print("==============================================")
+        for action, effects in sorted(self.effect_model.items(), key=lambda x: self.action_text(x[0])):
+            print(f"{self.action_text(action)} → {dict(effects)}")
 
-                continue
+        print("\n==============================================")
+        print("OBSERVED PLOT TRANSITIONS")
+        print("==============================================")
+        for (before, action, after), cnt in sorted(self.plot_effects.items()):
+            print(f"{before} + {self.action_text(action)} → {after}  (n={cnt})")
 
-            print(
-                f"{state:<20} + {action:<14} -> "
-                f"{dict(outcomes)}"
-            )
-
-        print("\n==========================================")
+        print("\n==============================================")
         print("PREDICTION STATISTICS")
-        print("==========================================")
-
-        print("Predictions:", self.total_predictions)
-
-        print("Correct:", self.correct_predictions)
-
-        print("Prediction errors:", self.prediction_errors)
-
+        print("==============================================")
+        print(f"Predictions      : {self.total_predictions}")
+        print(f"Correct          : {self.correct_predictions}")
+        print(f"Errors           : {self.prediction_errors}")
         if self.total_predictions:
+            acc = 100.0 * self.correct_predictions / self.total_predictions
+            print(f"Accuracy         : {acc:.2f}%")
+        print(f"Model discoveries: {len(self.discovery_events)}")
+        print(f"Replans          : {self.replans}")
 
-            accuracy = (
-                self.correct_predictions /
-                self.total_predictions
-            ) * 100
-
-            print(
-                f"Prediction accuracy: {accuracy:.2f}%"
-            )
-
-        print(
-            "Model discoveries:",
-            len(self.discovery_events)
-        )
-
-        print(
-            "Retry/replanning events:",
-            self.replans
-        )
-
-        print("\nSTATES OBSERVED BY SIMB:")
-
-        for state in sorted(self.observed_states):
-
-            print("-", state)
-
-        discovered_food_states = sorted(
-            state
-            for state in self.observed_states
-            if state.startswith("eating_")
-        )
-
-        print("\nDistinct food-related states discovered:")
-
-        for state in discovered_food_states:
-
-            print("-", state)
-
-        print(
-            "Total distinct food-related states:",
-            len(discovered_food_states)
-        )
+        print("\nSIMB BELIEVED INVENTORY")
+        for obj, qty in sorted(self.believed_inventory.items()):
+            print(f"  {obj}: {qty}")
 
 
 # ==========================================================
-# MAIN EXPERIMENT
+# EXPERIMENT RUNNER
 # ==========================================================
 
-def run_iapfe():
+def run_iapfe_v3(max_cycles: int = 250, seed: int = 7):
 
-    SEED = 7
+    env = SimA_Environment(seed=seed)
+    agent = SimB_IAPFE_Agent(seed=seed + 1, alpha=1.0)
 
-    MAX_CYCLES = 500
+    # Strict boundary assertions
+    assert agent.transition_model == {}
+    assert agent.believed_inventory == {}
+    assert not hasattr(agent, "fruit_stock")
+    assert not hasattr(agent, "seed_stock")
 
-    # Original five-action vocabulary retained.
+    print("=" * 60)
+    print(" IAPFE NESTED SIMULATION v3.0")
+    print(" GENERALIZABLE WORLD MODEL + CAUSAL EFFECTS")
+    print("=" * 60)
+    print("SimA : Private external environment")
+    print("SimB : Feature-based + Laplace-smoothed learner")
+    print("Initial knowledge : NONE")
+    print("Action vocabulary : Generic interaction primitives")
+    print(f"Maximum cycles   : {max_cycles}")
+    print("=" * 60)
+    print("STRICT BOUNDARY TEST: PASSED")
+    print("=" * 60)
 
-    actions = [
-        "look_for_food",
-        "grab_apple",
-        "digest",
-        "rest",
-        "wake_up"
-    ]
-
-    # ----------------------------------------------
-    # INITIALIZE INDEPENDENT SYSTEMS
-    # ----------------------------------------------
-
-    env = SimA_Environment(seed=SEED)
-
-    agent = SimB_IAPFE_Agent(
-        actions,
-        seed=SEED + 1
-    )
-
-    # ----------------------------------------------
-    # EXPERIMENT HEADER
-    # ----------------------------------------------
-
-    print("\n==================================================")
-
-    print(" IAPFE NESTED SIMULATION v2.2")
-
-    print(" EXPANDED AUTONOMOUS ENVIRONMENTAL DISCOVERY")
-
-    print("==================================================")
-
-    print("Goal:", agent.goal)
-
-    print("SimA: Expanded hidden environment")
-
-    print("SimB: Empty initial world model")
-
-    print("Resource inventory: HIDDEN")
-
-    print("Resource categories: HIDDEN")
-
-    print("Resource quantities: HIDDEN")
-
-    print("Alternative resource knowledge: NONE")
-
-    print("Action vocabulary:", len(actions))
-
-    print("Maximum cycles:", MAX_CYCLES)
-
-    print("==================================================\n")
-
+    observation = env.observe()
     goal_reached = False
+    cycle = 0
 
-    # ==================================================
-    # MAIN INTERACTION LOOP
-    # ==================================================
+    for cycle in range(1, max_cycles + 1):
+        state = agent.represent(observation)
+        action = agent.decide(state, observation)
+        predicted = agent.predict(state, action)
 
-    for cycle in range(1, MAX_CYCLES + 1):
+        next_obs = env.step(action)
+        new_state, accurate = agent.learn(state, action, predicted, next_obs)
 
-        # ------------------------------------------
-        # STEP 1: PERCEPTION
-        # ------------------------------------------
+        status = "MATCH" if accurate else "MODEL UPDATED"
+        pred_str = "UNKNOWN" if predicted == "unknown" else agent.state_text(predicted)
 
-        raw_obs = env.observe()
+        print(f"Cycle {cycle:03d} | State: {agent.state_text(state)} | "
+              f"Action: {agent.action_text(action)} | "
+              f"Pred: {pred_str} | Actual: {agent.state_text(new_state)} | {status}")
 
-        # ------------------------------------------
-        # STEP 2: REPRESENTATION
-        # ------------------------------------------
+        for event in next_obs["events"]:
+            if event not in ("no_effect", "searched", "rested", "no_growth"):
+                print(f"    OBSERVED EVENT: {event}")
 
-        state = agent.represent(raw_obs)
-
-        # ------------------------------------------
-        # STEP 3: DECISION
-        # ------------------------------------------
-
-        chosen_action = agent.decide(state)
-
-        # ------------------------------------------
-        # STEP 4: PREDICTION
-        # ------------------------------------------
-
-        predicted_next = agent.predict(
-            state,
-            chosen_action
-        )
-
-        # ------------------------------------------
-        # STEP 5: ACTION IN SIMA
-        # ------------------------------------------
-
-        actual_next = env.step(chosen_action)
-
-        # ------------------------------------------
-        # STEP 6: LEARNING
-        # ------------------------------------------
-
-        # Check whether the outcome is a new observation
-        # BEFORE adding it to SimB's observed-state set.
-
-        new_state_discovered = (
-            actual_next not in agent.observed_states
-        )
-
-        accurate = agent.learn(
-            state,
-            chosen_action,
-            predicted_next,
-            actual_next
-        )
-
-        status = (
-            "MATCH"
-            if accurate
-            else "UPDATED MODEL"
-        )
-
-        # ------------------------------------------
-        # CYCLE OUTPUT
-        # ------------------------------------------
-
-        print(
-            f"Cycle {cycle:03d} | "
-            f"State: {state:<20} | "
-            f"Act: {chosen_action:<14} | "
-            f"Pred: {predicted_next:<20} -> "
-            f"Real: {actual_next:<20} "
-            f"[{status}]"
-        )
-
-        # ------------------------------------------
-        # NEW ENVIRONMENTAL STATE
-        # ------------------------------------------
-
-        if new_state_discovered:
-
-            print(
-                "\n>>> NEW OBSERVABLE STATE DISCOVERED <<<"
-            )
-
-            print(
-                ">>> SimB has encountered an unknown outcome. <<<"
-            )
-
-            print(
-                ">>> Internal world model updated. <<<\n"
-            )
-
-        # ------------------------------------------
-        # PREDICTION ERROR
-        # ------------------------------------------
-
-        if (
-            predicted_next != "unknown"
-            and predicted_next != actual_next
-        ):
-
-            print(
-                "\n>>> PREDICTION ERROR DETECTED <<<"
-            )
-
-            print(
-                ">>> Environmental outcome differed "
-                "from expectation. <<<\n"
-            )
-
-        # ------------------------------------------
-        # GOAL DETECTION
-        # ------------------------------------------
-
-        if actual_next == agent.goal:
-
-            print(
-                f"\n>>> GOAL '{agent.goal}' "
-                f"ACHIEVED ON CYCLE {cycle}! <<<"
-            )
-
+        if new_state[2] == agent.goal:
+            print("\n>>> NEW FOOD SOURCE DISCOVERED <<<")
+            print(f">>> Goal achieved on cycle {cycle} <<<")
             goal_reached = True
-
             break
 
-    # ==================================================
-    # FINAL EXPERIMENT RESULTS
-    # ==================================================
+        observation = next_obs
 
-    print("\n==================================================")
-
+    # Final report
+    print("\n" + "=" * 60)
     print("EXPERIMENT RESULTS")
-
-    print("==================================================")
-
-    print("Goal achieved:", goal_reached)
-
-    print("Total cycles:", cycle)
-
-    print("Maximum cycle budget:", MAX_CYCLES)
-
-    # ----------------------------------------------
-    # SIMB MODEL INSPECTION
-    # ----------------------------------------------
+    print("=" * 60)
+    print(f"Goal achieved : {goal_reached}")
+    print(f"Cycles        : {cycle}")
+    print(f"Max cycles    : {max_cycles}")
 
     agent.inspect_model()
 
-    # ==================================================
-    # SIMA PRIVATE ENVIRONMENT AUDIT
-    # ==================================================
+    print("\n==============================================")
+    print("SIMA PRIVATE ENVIRONMENT AUDIT (HIDDEN)")
+    print("==============================================")
+    for k, v in env.audit().items():
+        print(f"{k}: {v}")
 
-    print("\n==========================================")
-
-    print("SIMA PRIVATE ENVIRONMENT AUDIT")
-
-    print("(NOT ACCESSIBLE TO SIMB)")
-
-    print("==========================================")
-
-    print("\nInitial inventory:")
-
-    for resource, quantity in env.initial_resources.items():
-
-        print(f"{resource}: {quantity}")
-
-    print("\nResources consumed:")
-
-    for resource in env.initial_resources:
-
-        print(
-            f"{resource}: "
-            f"{env.total_consumed[resource]}"
-        )
-
-    print("\nResources remaining:")
-
-    for resource, quantity in env.resources.items():
-
-        print(f"{resource}: {quantity}")
-
-    print("\nHidden meals remaining:")
-
-    print(env.meals_remaining)
-
-    print("\nTotal environmental interactions:")
-
-    print(env.step_count)
-
-    print("\n==========================================")
-
+    print("\n==============================================")
     print("SIMULATION COMPLETE")
+    print("==============================================")
 
-    print("==========================================")
-
-
-# ==========================================================
-# EXECUTION
-# ==========================================================
 
 if __name__ == "__main__":
-
-    run_iapfe()
+    run_iapfe_v3(max_cycles=250, seed=7)

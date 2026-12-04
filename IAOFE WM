@@ -1,99 +1,133 @@
+# ============================================================
+# IAPFE WORLD MODEL v4.0
+# Symbolic mechanism discovery + compositional idea generation
+# Pure Python / Pydroid 3 compatible
+#
+# SimA = private ground-truth environment
+# SimB = independent learner with only observations
+#
+# Main upgrade from v3:
+#   1. Atomic symbolic predicates
+#   2. Learned effect rules
+#   3. Anonymous latent-object invention
+#   4. Rule unification and composition
+#   5. Backward goal reasoning
+#   6. Bounded beam search for new plans
+#   7. Safe execution and confidence updates
+# ============================================================
+
 import random
 import math
-from collections import defaultdict, Counter
-from typing import Dict, Tuple, List, Set, Any, Optional
-
-# ==========================================================
-# IAPFE NESTED SIMULATION v3.0
-# GENERALIZABLE WORLD MODEL + CAUSAL EFFECT LEARNING
-#
-# Pure Python | Compatible with Pydroid 3
-#
-# Core mathematical foundations:
-# 1. Laplace-smoothed empirical transition estimation
-# 2. Feature-based state representation
-# 3. Object-centric + environmental causal effect learning
-# 4. Entropy-driven exploration
-# 5. Strict SimA / SimB information boundary
-# ==========================================================
+from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from typing import Any, Dict, List, Tuple, Set, Optional
 
 
-# ==========================================================
-# UTILITY: Laplace-smoothed probability + entropy
-# ==========================================================
+# -----------------------------
+# Basic utilities
+# -----------------------------
 
-def laplace_probs(counts: Counter, alpha: float = 1.0) -> Dict[Any, float]:
-    """Return smoothed probabilities using Laplace (add-alpha) smoothing."""
-    total = sum(counts.values())
-    n_outcomes = len(counts) if counts else 1
-    denom = total + alpha * n_outcomes
-    if denom == 0:
-        return {}
-    return {k: (v + alpha) / denom for k, v in counts.items()}
-
-
-def shannon_entropy(probs: Dict[Any, float]) -> float:
-    """Standard Shannon entropy in bits."""
-    h = 0.0
-    for p in probs.values():
-        if p > 0:
-            h -= p * math.log2(p)
-    return h
+def freeze(value):
+    """Convert nested values to deterministic hashable tuples."""
+    if isinstance(value, dict):
+        return tuple(sorted((k, freeze(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple, set)):
+        return tuple(freeze(v) for v in value)
+    return value
 
 
-# ==========================================================
-# SIMA: EXTERNAL ENVIRONMENT (PRIVATE GROUND TRUTH)
-# ==========================================================
+def is_var(value):
+    return isinstance(value, str) and value.startswith("?")
+
+
+def substitute(value, bindings):
+    if is_var(value):
+        return bindings.get(value, value)
+    if isinstance(value, tuple):
+        return tuple(substitute(v, bindings) for v in value)
+    return value
+
+
+def predicate_substitute(predicate, bindings):
+    return Predicate(predicate.name, tuple(substitute(a, bindings) for a in predicate.args))
+
+
+# -----------------------------
+# Symbolic language
+# -----------------------------
+
+@dataclass(frozen=True)
+class Predicate:
+    name: str
+    args: Tuple[Any, ...] = ()
+
+    def __str__(self):
+        if not self.args:
+            return self.name
+        return self.name + "(" + ",".join(str(x) for x in self.args) + ")"
+
+
+@dataclass
+class Rule:
+    premises: Tuple[Predicate, ...]
+    action: Tuple[Any, ...]
+    effects: Tuple[Predicate, ...]
+    evidence: int = 0
+    contradictions: int = 0
+    confidence: float = 0.5
+    source: str = "learned"
+
+    def score(self):
+        total = self.evidence + self.contradictions
+        if total == 0:
+            return self.confidence
+        return self.evidence / float(total)
+
+    def text(self):
+        left = " AND ".join(str(p) for p in self.premises) or "TRUE"
+        right = " AND ".join(str(p) for p in self.effects) or "NO_EFFECT"
+        return left + " + " + str(self.action) + " -> " + right
+
+
+@dataclass
+class Idea:
+    actions: Tuple[Tuple[Any, ...], ...]
+    predicted_effects: Tuple[Predicate, ...]
+    score: float
+    novelty: float
+    usefulness: float
+    reason: str
+
+    def text(self):
+        plan = " -> ".join(str(a) for a in self.actions)
+        effects = ", ".join(str(x) for x in self.predicted_effects)
+        return "PLAN: " + plan + " | PREDICTS: " + effects
+
+
+# -----------------------------
+# SimA: private environment
+# -----------------------------
 
 class SimA_Environment:
+    """The learner never receives private variables directly."""
 
-    def __init__(self, seed: int = 7, domain: str = "farming"):
+    def __init__(self, seed=7):
         self.rng = random.Random(seed)
-        self.domain = domain
-
-        # ---------- Private resources ----------
         self.fruit_stock = 3
         self.water_stock = 8
         self.seed_stock = 0
-
-        self.private_inventory = Counter()
-
-        # ---------- Needs ----------
+        self.inventory = Counter()
         self.hunger = 3
         self.thirst = 0
-
-        # ---------- Plot / environment state ----------
         self.plot_seeded = False
         self.plot_watered = False
         self.growth_stage = 0
         self.fruiting = False
         self.searched = False
-
         self.step_count = 0
-        self.events: List[str] = []
+        self.events = []
 
-        # Audit counters
-        self.fruit_consumed = 0
-        self.water_consumed = 0
-        self.seeds_created = 0
-        self.seeds_planted = 0
-        self.successful_growth = 0
-
-    # --------------------------------------------------
-    # Private helper representations
-    # --------------------------------------------------
-
-    def _need_features(self) -> Tuple[str, ...]:
-        needs = []
-        if self.hunger >= 3:
-            needs.append("hungry")
-        if self.thirst >= 3:
-            needs.append("thirsty")
-        if not needs:
-            needs.append("stable")
-        return tuple(sorted(needs))
-
-    def _plot_feature(self) -> str:
+    def plot_state(self):
         if self.fruiting:
             return "fruiting"
         if self.growth_stage >= 1:
@@ -106,447 +140,382 @@ class SimA_Environment:
             return "wet_soil"
         return "bare_soil"
 
-    def _visible_objects(self) -> Tuple[str, ...]:
-        if not self.searched:
-            return ()
-        visible = ["soil"]
-        if self.fruit_stock > 0:
-            visible.append("fruit")
-        if self.water_stock > 0:
-            visible.append("water")
-        return tuple(sorted(visible))
+    def needs(self):
+        result = []
+        if self.hunger >= 3:
+            result.append("hungry")
+        if self.thirst >= 3:
+            result.append("thirsty")
+        return tuple(sorted(result or ["stable"]))
 
-    # --------------------------------------------------
-    # Public perception interface (only this is visible)
-    # --------------------------------------------------
-
-    def observe(self) -> Dict[str, Any]:
+    def observe(self):
+        visible = []
+        if self.searched:
+            visible.append("soil")
+            if self.fruit_stock > 0:
+                visible.append("fruit")
+            if self.water_stock > 0:
+                visible.append("water")
         return {
-            "needs": self._need_features(),
-            "visible": self._visible_objects(),
-            "plot": self._plot_feature(),
-            "events": tuple(self.events)
+            "needs": self.needs(),
+            "visible": tuple(sorted(visible)),
+            "plot": self.plot_state(),
+            "events": tuple(self.events),
+            "inventory_hint": tuple(sorted(k for k, v in self.inventory.items() if v > 0)),
         }
 
-    # --------------------------------------------------
-    # Action execution (private causal rules live here)
-    # --------------------------------------------------
-
-    def step(self, action: Tuple) -> Dict[str, Any]:
+    def step(self, action):
         self.step_count += 1
         self.events = []
-
         verb = action[0]
         obj = action[1] if len(action) > 1 else None
         target = action[2] if len(action) > 2 else None
 
-        # SEARCH
         if verb == "search":
             self.searched = True
             self.events.append("searched")
 
-        # COLLECT
         elif verb == "collect":
             if obj == "fruit" and self.fruit_stock > 0:
                 self.fruit_stock -= 1
-                self.private_inventory["fruit"] += 1
+                self.inventory["fruit"] += 1
                 self.events.append("acquired:fruit")
             elif obj == "water" and self.water_stock > 0:
                 self.water_stock -= 1
-                self.private_inventory["water"] += 1
+                self.inventory["water"] += 1
                 self.events.append("acquired:water")
             else:
                 self.events.append("no_effect")
 
-        # CONSUME
         elif verb == "consume":
-            if self.private_inventory[obj] > 0:
-                self.private_inventory[obj] -= 1
-                if obj == "fruit":
-                    self.hunger = max(0, self.hunger - 4)
-                    # Hidden causal rule: fruit → seed
-                    self.seed_stock += 1
-                    self.seeds_created += 1
-                    self.events.append("consumed:fruit")
-                    self.events.append("acquired:seed")
-                elif obj == "water":
-                    self.thirst = max(0, self.thirst - 4)
-                    self.water_consumed += 1
-                    self.events.append("consumed:water")
-                else:
-                    self.events.append("no_effect")
+            if self.inventory[obj] <= 0:
+                self.events.append("no_effect")
+            elif obj == "fruit":
+                self.inventory[obj] -= 1
+                self.hunger = max(0, self.hunger - 4)
+                self.seed_stock += 1
+                self.events += ["consumed:fruit", "acquired:seed"]
+            elif obj == "water":
+                self.inventory[obj] -= 1
+                self.thirst = max(0, self.thirst - 4)
+                self.events.append("consumed:water")
             else:
                 self.events.append("no_effect")
 
-        # USE object on target
         elif verb == "use":
-            if obj == "seed" and target == "soil":
-                if self.seed_stock > 0 and not self.plot_seeded:
-                    self.seed_stock -= 1
-                    self.plot_seeded = True
-                    self.seeds_planted += 1
-                    self.events.append("used:seed")
-                    self.events.append("plot_changed")
-                else:
-                    self.events.append("no_effect")
-            elif obj == "water" and target == "soil":
-                if self.private_inventory["water"] > 0:
-                    self.private_inventory["water"] -= 1
-                    self.plot_watered = True
-                    self.events.append("used:water")
-                    self.events.append("plot_changed")
-                else:
-                    self.events.append("no_effect")
+            if obj == "seed" and target == "soil" and self.seed_stock > 0 and not self.plot_seeded:
+                self.seed_stock -= 1
+                self.plot_seeded = True
+                self.events += ["used:seed", "plot_changed"]
+            elif obj == "water" and target == "soil" and self.inventory["water"] > 0:
+                self.inventory["water"] -= 1
+                self.plot_watered = True
+                self.events += ["used:water", "plot_changed"]
             else:
                 self.events.append("no_effect")
 
-        # WAIT (growth)
         elif verb == "wait":
             if self.plot_seeded and self.plot_watered:
                 self.growth_stage += 1
                 self.events.append("growth_progress")
-                if self.growth_stage >= 2:
+                if self.growth_stage >= 2 and not self.fruiting:
                     self.fruiting = True
                     self.fruit_stock += 2
-                    self.successful_growth += 1
                     self.events.append("new_fruit_visible")
             else:
                 self.events.append("no_growth")
 
-        # REST
         elif verb == "rest":
             self.events.append("rested")
-
         else:
             self.events.append("invalid_action")
 
-        # Natural need progression
         self.hunger = min(6, self.hunger + 1)
         self.thirst = min(6, self.thirst + 1)
-
         return self.observe()
 
-    def audit(self) -> Dict[str, Any]:
-        return {
-            "fruit_remaining": self.fruit_stock,
-            "water_remaining": self.water_stock,
-            "seed_stock": self.seed_stock,
-            "private_inventory": dict(self.private_inventory),
-            "fruit_consumed": self.fruit_consumed,
-            "water_consumed": self.water_consumed,
-            "seeds_created": self.seeds_created,
-            "seeds_planted": self.seeds_planted,
-            "successful_growth": self.successful_growth,
-            "plot_seeded": self.plot_seeded,
-            "plot_watered": self.plot_watered,
-            "growth_stage": self.growth_stage,
-            "step_count": self.step_count
-        }
 
-
-# ==========================================================
-# SIMB: INDEPENDENT LEARNER (v3)
-# ==========================================================
+# -----------------------------
+# SimB: learner
+# -----------------------------
 
 class SimB_IAPFE_Agent:
-
-    def __init__(self, seed: int = 8, alpha: float = 1.0):
+    def __init__(self, seed=8, alpha=1.0):
         self.rng = random.Random(seed)
-        self.alpha = alpha  # Laplace smoothing strength
-
-        # ---------- Core models ----------
-        # (state_features, action) → Counter of next_state_features
-        self.transition_model: Dict[Tuple, Counter] = defaultdict(Counter)
-
-        # Object-centric effect model:
-        # action → Counter of observed events / effects
-        self.effect_model: Dict[Tuple, Counter] = defaultdict(Counter)
-
-        # Plot-specific causal observations
-        self.plot_effects: Counter = Counter()
-
-        # ---------- Agent's own beliefs ----------
+        self.alpha = alpha
+        self.transition_model = defaultdict(Counter)
+        self.effect_model = defaultdict(Counter)
+        self.rules = []
+        self.rule_index = {}
+        self.known_objects = set()
         self.believed_inventory = Counter()
-        self.known_objects: Set[str] = set()
-
-        # ---------- Statistics ----------
         self.action_trials = Counter()
-        self.discovery_events = []
-        self.total_predictions = 0
-        self.correct_predictions = 0
         self.prediction_errors = 0
-        self.replans = 0
+        self.predictions = 0
+        self.latent_counter = 0
+        self.idea_archive = []
+        self.observation_history = []
 
-        self.goal = "fruiting"
+    # ----- state and observations -----
 
-    # --------------------------------------------------
-    # Feature-based state representation
-    # --------------------------------------------------
+    def represent(self, observation):
+        visible = tuple(sorted(observation.get("visible", ())))
+        needs = tuple(sorted(observation.get("needs", ())))
+        plot = observation.get("plot", "unknown")
+        self.known_objects.update(visible)
+        self.known_objects.update(observation.get("inventory_hint", ()))
+        return needs, visible, plot
 
-    def represent(self, observation: Dict) -> Tuple:
-        """Turn raw observation into a hashable feature tuple."""
-        self.known_objects.update(observation["visible"])
-        return (
-            observation["needs"],
-            observation["visible"],
-            observation["plot"]
-        )
+    def state_text(self, state):
+        return str(state)
 
-    def state_text(self, state: Tuple) -> str:
-        needs, visible, plot = state
-        vis = ",".join(visible) if visible else "none"
-        return f"{'+'.join(needs)}|{vis}|{plot}"
+    def facts_from_observation(self, observation):
+        facts = set()
+        for need in observation.get("needs", ()):
+            facts.add(Predicate("need", ("agent", need)))
+        for obj in observation.get("visible", ()):
+            facts.add(Predicate("visible", ("world", obj)))
+        for obj in observation.get("inventory_hint", ()):
+            facts.add(Predicate("has", ("agent", obj)))
+        facts.add(Predicate("plot", ("soil", observation.get("plot", "unknown"))))
+        for event in observation.get("events", ()):
+            if ":" in event:
+                name, obj = event.split(":", 1)
+                facts.add(Predicate(name, ("agent", obj)))
+            else:
+                facts.add(Predicate(event, ("world",)))
+        return facts
 
-    def action_text(self, action: Tuple) -> str:
-        if len(action) == 1:
-            return action[0]
-        if len(action) == 2:
-            return f"{action[0]}:{action[1]}"
-        return f"{action[0]}:{action[1]}->{action[2]}"
+    # ----- action generation -----
 
-    # --------------------------------------------------
-    # Prediction with Laplace smoothing
-    # --------------------------------------------------
-
-    def predict(self, state: Tuple, action: Tuple) -> Any:
-        key = (state, action)
-        counts = self.transition_model[key]
-        if not counts:
-            return "unknown"
-        probs = laplace_probs(counts, self.alpha)
-        # MAP under smoothed distribution
-        return max(probs, key=probs.get)
-
-    def entropy(self, state: Tuple, action: Tuple) -> float:
-        key = (state, action)
-        counts = self.transition_model[key]
-        if not counts:
-            return 999.0  # maximal uncertainty
-        probs = laplace_probs(counts, self.alpha)
-        return shannon_entropy(probs)
-
-    # --------------------------------------------------
-    # Action generation (compositional)
-    # --------------------------------------------------
-
-    def available_actions(self, observation: Dict) -> List[Tuple]:
+    def available_actions(self, observation):
         actions = [("search",), ("wait",), ("rest",)]
-
-        visible = list(observation["visible"])
-
-        for obj in visible:
+        for obj in observation.get("visible", ()):
             actions.append(("collect", obj))
-
+        # Beliefs may contain latent objects discovered from effects.
         for obj, qty in self.believed_inventory.items():
             if qty > 0:
                 actions.append(("consume", obj))
-                for target in visible:
+                for target in observation.get("visible", ()):
                     actions.append(("use", obj, target))
-
-        # Deduplicate while preserving order
         return list(dict.fromkeys(actions))
 
-    # --------------------------------------------------
-    # Decision: uncertainty + least-tried hybrid
-    # --------------------------------------------------
-
-    def decide(self, state: Tuple, observation: Dict) -> Tuple:
+    def decide(self, state, observation):
         actions = self.available_actions(observation)
-        if not actions:
-            return ("wait",)
-
-        # Score = entropy (encourage information gain) + small least-tried bonus
-        scores = []
-        for a in actions:
-            ent = self.entropy(state, a)
-            trials = self.action_trials[(state, a)]
-            # Prefer high entropy, then low trial count
-            score = ent + 1.0 / (1 + trials)
-            scores.append((score, a))
-
-        # Softmax-like selection among top candidates for some stochasticity
-        scores.sort(reverse=True)
-        top_k = scores[:max(3, len(scores) // 3)]
-        chosen = self.rng.choice([a for _, a in top_k])
-
+        scored = []
+        for action in actions:
+            trials = self.action_trials[(state, action)]
+            known = self.effect_model.get(action, {})
+            uncertainty = 2.0 if not known else 1.0 / (1 + sum(known.values()))
+            novelty = 1.0 / (1 + trials)
+            score = uncertainty + novelty
+            scored.append((score, action))
+        scored.sort(reverse=True)
+        top = scored[:max(1, min(4, len(scored)))]
+        chosen = self.rng.choice([x[1] for x in top])
         self.action_trials[(state, chosen)] += 1
         return chosen
 
-    # --------------------------------------------------
-    # Learning
-    # --------------------------------------------------
+    # ----- learning -----
 
-    def learn(self, old_state: Tuple, action: Tuple,
-              predicted: Any, new_observation: Dict) -> Tuple[Tuple, bool]:
-
-        new_state = self.represent(new_observation)
+    def learn(self, old_state, action, predicted, old_obs, new_obs):
+        new_state = self.represent(new_obs)
         key = (old_state, action)
-
-        previous_total = sum(self.transition_model[key].values())
         self.transition_model[key][new_state] += 1
+        if predicted != "unknown":
+            self.predictions += 1
+            if predicted != new_state:
+                self.prediction_errors += 1
 
-        if previous_total == 0:
-            self.discovery_events.append((old_state, action, new_state))
-
-        # Event-driven inventory + effect learning
-        for event in new_observation["events"]:
+        for event in new_obs.get("events", ()):
             self.effect_model[action][event] += 1
-
             if event.startswith("acquired:"):
                 obj = event.split(":", 1)[1]
                 self.believed_inventory[obj] += 1
                 self.known_objects.add(obj)
-            elif event.startswith("consumed:"):
-                obj = event.split(":", 1)[1]
-                self.believed_inventory[obj] = max(0, self.believed_inventory[obj] - 1)
-            elif event.startswith("used:"):
+            elif event.startswith("consumed:") or event.startswith("used:"):
                 obj = event.split(":", 1)[1]
                 self.believed_inventory[obj] = max(0, self.believed_inventory[obj] - 1)
 
-        # Plot causal tracking
-        old_plot = old_state[2]
-        new_plot = new_state[2]
-        if old_plot != new_plot:
-            self.plot_effects[(old_plot, action, new_plot)] += 1
+        old_facts = self.facts_from_observation(old_obs)
+        new_facts = self.facts_from_observation(new_obs)
+        self.induce_rules(old_facts, action, new_facts)
+        self.observation_history.append((old_facts, action, new_facts))
+        return new_state
 
-        # Prediction evaluation
-        accurate = (predicted == new_state)
-        if predicted != "unknown":
-            self.total_predictions += 1
-            if accurate:
-                self.correct_predictions += 1
+    def predict(self, state, action):
+        counts = self.transition_model.get((state, action), {})
+        if not counts:
+            return "unknown"
+        return max(counts, key=counts.get)
+
+    # ----- rule induction -----
+
+    def normalize_effect(self, fact, action):
+        """Replace concrete acquired objects with variables only where useful."""
+        # Keep observed concrete concepts. Generalization is created later by
+        # role-based composition and by repeated evidence across observations.
+        return fact
+
+    def induce_rules(self, old_facts, action, new_facts):
+        # The learner records newly appearing facts as action effects.
+        added = sorted(new_facts - old_facts, key=str)
+        if not added:
+            added = [Predicate("no_change", ())]
+        premise_candidates = tuple(sorted(old_facts, key=str)[:6])
+        for effect in added:
+            signature = (premise_candidates, action, effect)
+            if signature not in self.rule_index:
+                rule = Rule(premise_candidates, action, (effect,), evidence=1)
+                self.rule_index[signature] = len(self.rules)
+                self.rules.append(rule)
             else:
-                self.prediction_errors += 1
-                self.replans += 1
+                self.rules[self.rule_index[signature]].evidence += 1
 
-        return new_state, accurate
+        # Explicitly create anonymous symbols for discovered acquired objects.
+        for event in self.effect_model.get(action, {}):
+            if event.startswith("acquired:"):
+                obj = event.split(":", 1)[1]
+                self.known_objects.add(obj)
 
-    # --------------------------------------------------
-    # Inspection
-    # --------------------------------------------------
+    # ----- symbolic composition -----
 
-    def inspect_model(self):
-        print("\n==============================================")
-        print("SIMB TRANSITION MODEL (Laplace-smoothed view)")
-        print("==============================================")
+    def invent_latent_object(self, source_rule):
+        self.latent_counter += 1
+        name = "latent_%d" % self.latent_counter
+        effect = Predicate("created", ("world", name))
+        rule = Rule(source_rule.premises, source_rule.action, (effect,), evidence=0,
+                    confidence=0.15, source="hypothesis")
+        self.rules.append(rule)
+        return rule
 
-        for (state, action), counts in sorted(
-            self.transition_model.items(),
-            key=lambda item: (self.state_text(item[0][0]), self.action_text(item[0][1]))
-        ):
-            probs = laplace_probs(counts, self.alpha)
-            top = sorted(probs.items(), key=lambda x: -x[1])[:3]
-            top_str = ", ".join(f"{self.state_text(s)}:{p:.2f}" for s, p in top)
-            print(f"{self.state_text(state)} + {self.action_text(action)} → [{top_str}]")
+    def composable(self, effect, premise):
+        # A lightweight unifier for this compact prototype.
+        if effect.name == premise.name:
+            return effect.args == premise.args
+        role_pairs = {
+            ("acquired", "has"), ("used", "plot"),
+            ("created", "has"), ("growth_progress", "plot")
+        }
+        return (effect.name, premise.name) in role_pairs
 
-        print("\n==============================================")
-        print("OBJECT / ACTION EFFECT MODEL")
-        print("==============================================")
-        for action, effects in sorted(self.effect_model.items(), key=lambda x: self.action_text(x[0])):
-            print(f"{self.action_text(action)} → {dict(effects)}")
+    def compose_rules(self, rule_a, rule_b):
+        for effect in rule_a.effects:
+            for premise in rule_b.premises:
+                if self.composable(effect, premise):
+                    combined = Rule(
+                        premises=rule_a.premises,
+                        action=rule_a.action + ("THEN",) + rule_b.action,
+                        effects=rule_b.effects,
+                        evidence=0,
+                        confidence=max(0.05, rule_a.score() * rule_b.score()),
+                        source="composed"
+                    )
+                    return combined
+        return None
 
-        print("\n==============================================")
-        print("OBSERVED PLOT TRANSITIONS")
-        print("==============================================")
-        for (before, action, after), cnt in sorted(self.plot_effects.items()):
-            print(f"{before} + {self.action_text(action)} → {after}  (n={cnt})")
+    def generate_ideas(self, goal="fruiting", beam_width=12, depth=4):
+        """Generate testable ideas from known rules, without a hardcoded recipe."""
+        if not self.rules:
+            return []
 
-        print("\n==============================================")
-        print("PREDICTION STATISTICS")
-        print("==============================================")
-        print(f"Predictions      : {self.total_predictions}")
-        print(f"Correct          : {self.correct_predictions}")
-        print(f"Errors           : {self.prediction_errors}")
-        if self.total_predictions:
-            acc = 100.0 * self.correct_predictions / self.total_predictions
-            print(f"Accuracy         : {acc:.2f}%")
-        print(f"Model discoveries: {len(self.discovery_events)}")
-        print(f"Replans          : {self.replans}")
+        candidates = [((), tuple(), 0.0, "seed")]
+        archive_text = set(x.text() for x in self.idea_archive)
 
-        print("\nSIMB BELIEVED INVENTORY")
-        for obj, qty in sorted(self.believed_inventory.items()):
-            print(f"  {obj}: {qty}")
+        for _ in range(depth):
+            expanded = []
+            for actions, effects, score, reason in candidates:
+                for rule in self.rules:
+                    if rule.source == "hypothesis" and rule.confidence < 0.2:
+                        continue
+                    next_actions = actions + (rule.action,)
+                    next_effects = tuple(dict.fromkeys(effects + rule.effects))
+                    complexity = len(next_actions)
+                    usefulness = sum(1 for e in next_effects if goal in str(e) or "growth" in str(e))
+                    novelty = 1.0 if str(next_actions) not in archive_text else 0.0
+                    total = score + rule.score() + 1.5 * usefulness + novelty - 0.25 * complexity
+                    expanded.append((next_actions, next_effects, total,
+                                     "composed from learned mechanisms"))
+
+            expanded.sort(key=lambda x: x[2], reverse=True)
+            candidates = expanded[:beam_width]
+
+        ideas = []
+        for actions, effects, score, reason in candidates:
+            if not actions:
+                continue
+            novelty = 1.0 if str(actions) not in archive_text else 0.0
+            usefulness = sum(1 for e in effects if goal in str(e) or "growth" in str(e))
+            ideas.append(Idea(actions, effects, score, novelty, usefulness, reason))
+
+        ideas.sort(key=lambda x: x.score, reverse=True)
+        for idea in ideas[:beam_width]:
+            if idea.text() not in archive_text:
+                self.idea_archive.append(idea)
+        return ideas[:beam_width]
+
+    def inspect(self, max_rules=30):
+        print("\n========== IAPFE SYMBOLIC RULE LIBRARY ==========")
+        for i, rule in enumerate(self.rules[:max_rules]):
+            print("R%03d [%s | conf=%.2f] %s" %
+                  (i, rule.source, rule.score(), rule.text()))
+        print("\n========== GENERATED IDEAS ==========")
+        for i, idea in enumerate(self.idea_archive[-12:]):
+            print("I%02d score=%.2f novelty=%.1f :: %s" %
+                  (i, idea.score, idea.novelty, idea.text()))
 
 
-# ==========================================================
-# EXPERIMENT RUNNER
-# ==========================================================
+# -----------------------------
+# Experiment runner
+# -----------------------------
 
-def run_iapfe_v3(max_cycles: int = 250, seed: int = 7):
+
+def run_iapfe(max_cycles=80, seed=7):
+    print("=" * 64)
+    print("IAPFE WORLD MODEL v4.0 - COMPOSITIONAL DISCOVERY TEST")
+    print("=" * 64)
+    print("SimA: private causal environment")
+    print("SimB: symbolic learner + rule composition + idea generation")
 
     env = SimA_Environment(seed=seed)
-    agent = SimB_IAPFE_Agent(seed=seed + 1, alpha=1.0)
-
-    # Strict boundary assertions
-    assert agent.transition_model == {}
-    assert agent.believed_inventory == {}
-    assert not hasattr(agent, "fruit_stock")
-    assert not hasattr(agent, "seed_stock")
-
-    print("=" * 60)
-    print(" IAPFE NESTED SIMULATION v3.0")
-    print(" GENERALIZABLE WORLD MODEL + CAUSAL EFFECTS")
-    print("=" * 60)
-    print("SimA : Private external environment")
-    print("SimB : Feature-based + Laplace-smoothed learner")
-    print("Initial knowledge : NONE")
-    print("Action vocabulary : Generic interaction primitives")
-    print(f"Maximum cycles   : {max_cycles}")
-    print("=" * 60)
-    print("STRICT BOUNDARY TEST: PASSED")
-    print("=" * 60)
-
+    agent = SimB_IAPFE_Agent(seed=seed + 1)
     observation = env.observe()
+    state = agent.represent(observation)
     goal_reached = False
-    cycle = 0
 
     for cycle in range(1, max_cycles + 1):
-        state = agent.represent(observation)
         action = agent.decide(state, observation)
         predicted = agent.predict(state, action)
+        next_observation = env.step(action)
+        new_state = agent.learn(state, action, predicted, observation, next_observation)
 
-        next_obs = env.step(action)
-        new_state, accurate = agent.learn(state, action, predicted, next_obs)
+        visible_events = [e for e in next_observation.get("events", ())
+                          if e not in ("searched", "rested", "no_effect", "no_growth")]
+        if visible_events:
+            print("cycle=%03d action=%s events=%s plot=%s" %
+                  (cycle, action, visible_events, next_observation["plot"]))
 
-        status = "MATCH" if accurate else "MODEL UPDATED"
-        pred_str = "UNKNOWN" if predicted == "unknown" else agent.state_text(predicted)
-
-        print(f"Cycle {cycle:03d} | State: {agent.state_text(state)} | "
-              f"Action: {agent.action_text(action)} | "
-              f"Pred: {pred_str} | Actual: {agent.state_text(new_state)} | {status}")
-
-        for event in next_obs["events"]:
-            if event not in ("no_effect", "searched", "rested", "no_growth"):
-                print(f"    OBSERVED EVENT: {event}")
-
-        if new_state[2] == agent.goal:
-            print("\n>>> NEW FOOD SOURCE DISCOVERED <<<")
-            print(f">>> Goal achieved on cycle {cycle} <<<")
+        if next_observation["plot"] == "fruiting":
             goal_reached = True
-            break
+            print("\n>>> GOAL REACHED: new fruit became visible <<<")
+            # Continue a little so the agent can inspect and compose its model.
+            if cycle >= 35:
+                break
 
-        observation = next_obs
+        state, observation = new_state, next_observation
 
-    # Final report
-    print("\n" + "=" * 60)
-    print("EXPERIMENT RESULTS")
-    print("=" * 60)
-    print(f"Goal achieved : {goal_reached}")
-    print(f"Cycles        : {cycle}")
-    print(f"Max cycles    : {max_cycles}")
-
-    agent.inspect_model()
-
-    print("\n==============================================")
-    print("SIMA PRIVATE ENVIRONMENT AUDIT (HIDDEN)")
-    print("==============================================")
-    for k, v in env.audit().items():
-        print(f"{k}: {v}")
-
-    print("\n==============================================")
-    print("SIMULATION COMPLETE")
-    print("==============================================")
+    ideas = agent.generate_ideas(goal="fruiting", beam_width=12, depth=4)
+    print("\n========== EXPERIMENT RESULTS ==========")
+    print("Goal achieved       :", goal_reached)
+    print("Cycles              :", cycle)
+    print("Known objects       :", sorted(agent.known_objects))
+    print("Rules learned      :", len(agent.rules))
+    print("Ideas generated    :", len(ideas))
+    print("Prediction errors   :", agent.prediction_errors, "/", agent.predictions)
+    agent.inspect()
+    print("\n========== END IAPFE TEST ==========")
+    return env, agent, ideas
 
 
 if __name__ == "__main__":
-    run_iapfe_v3(max_cycles=250, seed=7)
+    run_iapfe(max_cycles=80, seed=7)

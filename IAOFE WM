@@ -1,118 +1,848 @@
-import random
-from collections import defaultdict
 
-# ==========================================
-# SimA: The External Environment (Dynamic World)
-# ==========================================
+import random
+from collections import defaultdict, deque
+
+# ==========================================================
+# IAPFE NESTED SIMULATION v2.2
+# EXPANDED AUTONOMOUS ENVIRONMENTAL DISCOVERY
+#
+# Pure Python | Pydroid 3
+#
+# SimA = External environment / ground truth
+# SimB = Independent internal world model
+#
+# SimB receives NO:
+# - Resource inventory
+# - Resource quantities
+# - Resource category list
+# - Resource distribution
+# - Remaining resource count
+# - Hidden environment rules
+#
+# Experimental configuration:
+# 6 hidden resource categories
+# 3 units per category
+# 18 total hidden units
+# 500 maximum cycles
+# ==========================================================
+
+
+# ==========================================================
+# SIMA: EXTERNAL ENVIRONMENT
+# ==========================================================
+
 class SimA_Environment:
-    def __init__(self):
-        self.states = ["hungry", "searching", "eating", "full", "sleeping"]
+
+    def __init__(self, seed=7):
+
+        self.rng = random.Random(seed)
+
         self.current_state = "hungry"
 
+        # PRIVATE INVENTORY.
+        # SimB never receives this dictionary.
+
+        self.resources = {
+            "apple": 3,
+            "pear": 3,
+            "banana": 3,
+            "orange": 3,
+            "strawberry": 3,
+            "mango": 3
+        }
+
+        self.initial_resources = dict(self.resources)
+
+        # Create a hidden pool containing individual units.
+        # Shuffle it so resource discovery is not predetermined.
+
+        self.resource_pool = []
+
+        for resource, quantity in self.resources.items():
+
+            for _ in range(quantity):
+
+                self.resource_pool.append(resource)
+
+        self.rng.shuffle(self.resource_pool)
+
+        # Hidden completion requirement.
+        # All 18 units must be consumed before FULL.
+
+        self.meals_remaining = len(self.resource_pool)
+
+        self.total_consumed = defaultdict(int)
+
+        self.step_count = 0
+
+    # ------------------------------------------------------
+    # PERCEPTION
+    # ------------------------------------------------------
+
     def observe(self):
-        # Step 1: Perception (Sensor reading from SimA)
+
+        # Only the current environmental state is exposed.
+
         return self.current_state
+
+    # ------------------------------------------------------
+    # ENVIRONMENTAL TRANSITION
+    # ------------------------------------------------------
 
     def step(self, action):
-        # Step 5: Action changes SimA dynamically
-        transitions = {
-            ("hungry", "look_for_food"): "searching",
-            ("hungry", "rest"): "hungry",
-            ("searching", "grab_apple"): "eating",
-            ("searching", "rest"): "hungry",
-            ("eating", "digest"): "full",
-            ("full", "rest"): "sleeping",
-            ("sleeping", "wake_up"): "hungry",
-        }
-        # Default fallback if action doesn't fit current state
-        self.current_state = transitions.get((self.current_state, action), self.current_state)
+
+        self.step_count += 1
+
+        # ----------------------------------------------
+        # HUNGRY
+        # ----------------------------------------------
+
+        if self.current_state == "hungry":
+
+            if action == "look_for_food":
+
+                self.current_state = "searching"
+
+        # ----------------------------------------------
+        # SEARCHING
+        # ----------------------------------------------
+
+        elif self.current_state == "searching":
+
+            if action == "rest":
+
+                self.current_state = "hungry"
+
+            elif action == "grab_apple":
+
+                # IMPORTANT:
+                # grab_apple is retained from v2.1 as a
+                # legacy collection-action identifier.
+                #
+                # It now operates as a generic collection
+                # actuator inside SimA.
+                #
+                # SimB does not receive the resource pool.
+
+                if self.resource_pool:
+
+                    resource = self.resource_pool.pop()
+
+                    self.resources[resource] -= 1
+
+                    self.total_consumed[resource] += 1
+
+                    self.current_state = (
+                        "eating_" + resource
+                    )
+
+                else:
+
+                    # No resources remain.
+
+                    self.current_state = "searching"
+
+        # ----------------------------------------------
+        # EATING ANY DISCOVERED RESOURCE
+        # ----------------------------------------------
+
+        elif self.current_state.startswith("eating_"):
+
+            if action == "digest":
+
+                self.meals_remaining -= 1
+
+                if self.meals_remaining <= 0:
+
+                    self.current_state = "full"
+
+                else:
+
+                    self.current_state = "hungry"
+
+        # ----------------------------------------------
+        # FULL
+        # ----------------------------------------------
+
+        elif self.current_state == "full":
+
+            if action == "rest":
+
+                self.current_state = "sleeping"
+
+        # ----------------------------------------------
+        # SLEEPING
+        # ----------------------------------------------
+
+        elif self.current_state == "sleeping":
+
+            if action == "wake_up":
+
+                self.current_state = "hungry"
+
         return self.current_state
 
 
-# ==========================================
-# SimB: The Agent's Internal World-Model & Mini-LLM
-# ==========================================
+# ==========================================================
+# SIMB: INTERNAL WORLD MODEL
+# ==========================================================
+
 class SimB_IAPFE_Agent:
-    def __init__(self, actions):
+
+    def __init__(self, actions, seed=8):
+
         self.actions = actions
-        # Internal model memory: maps (state, action) -> counts of observed next states
-        self.world_model = defaultdict(lambda: defaultdict(int))
+
+        self.rng = random.Random(seed)
+
+        # ----------------------------------------------
+        # EMPTY INITIAL WORLD MODEL
+        # ----------------------------------------------
+
+        self.world_model = defaultdict(
+            lambda: defaultdict(int)
+        )
+
+        # ----------------------------------------------
+        # PREDICTION STATISTICS
+        # ----------------------------------------------
+
+        self.total_predictions = 0
+
+        self.correct_predictions = 0
+
+        self.prediction_errors = 0
+
+        # Track mismatched transitions.
+        # Diagnostic only: does NOT permanently blacklist
+        # an action.
+
+        self.state_failures = defaultdict(int)
+
+        # ----------------------------------------------
+        # RETRY MECHANISM
+        # ----------------------------------------------
+
+        self.pending_retry = None
+
+        # ----------------------------------------------
+        # GOAL
+        # ----------------------------------------------
+
         self.goal = "sleeping"
 
+        # ----------------------------------------------
+        # LEARNING STATISTICS
+        # ----------------------------------------------
+
+        self.replans = 0
+
+        self.discovery_events = []
+
+        # Telemetry only.
+        # These are states SimB has actually observed.
+
+        self.observed_states = {"hungry"}
+
+    # ======================================================
+    # STEP 1: REPRESENTATION
+    # ======================================================
+
     def represent(self, raw_observation):
-        # Step 2: Representation (Compress raw input to relevant state token)
+
         return raw_observation.strip().lower()
 
+    # ======================================================
+    # STEP 2: PREDICTION
+    # ======================================================
+
     def predict(self, state, action):
-        # Step 3: Prediction (Simulate outcome inside SimB)
+
         outcomes = self.world_model[(state, action)]
+
         if not outcomes:
+
             return "unknown"
-        # Pick the most probable next state learned so far
-        return max(outcomes, key=outcomes.get)
+
+        return max(
+            outcomes,
+            key=outcomes.get
+        )
+
+    # ======================================================
+    # STEP 3: INTERNAL PLANNING
+    # ======================================================
+
+    def find_known_route(self, start):
+
+        """
+        Search the learned transition graph.
+
+        Only SimB's accumulated observations are used.
+
+        The most frequently observed outcome is used
+        as the representative transition.
+
+        IMPORTANT:
+        A prediction error does not permanently eliminate
+        an action from future exploration.
+
+        Multiple legitimate outcomes can exist for the
+        same state-action pair.
+        """
+
+        queue = deque([(start, [])])
+
+        visited = {start}
+
+        while queue:
+
+            current, path = queue.popleft()
+
+            if current == self.goal:
+
+                return path
+
+            for action in self.actions:
+
+                outcomes = self.world_model.get(
+                    (current, action)
+                )
+
+                if not outcomes:
+
+                    continue
+
+                next_state = max(
+                    outcomes,
+                    key=outcomes.get
+                )
+
+                if next_state == current:
+
+                    continue
+
+                if next_state == "unknown":
+
+                    continue
+
+                if next_state not in visited:
+
+                    visited.add(next_state)
+
+                    queue.append((
+                        next_state,
+                        path + [action]
+                    ))
+
+        return None
+
+    # ======================================================
+    # STEP 4: DECISION
+    # ======================================================
 
     def decide(self, current_state):
-        # Step 4: Decision (Simulate all actions in SimB to reach goal)
+
+        # ----------------------------------------------
+        # 1. RETRY AFTER A NO-CHANGE PREDICTION ERROR
+        # ----------------------------------------------
+
+        if self.pending_retry is not None:
+
+            retry_state, retry_action = self.pending_retry
+
+            self.pending_retry = None
+
+            if retry_state == current_state:
+
+                self.replans += 1
+
+                return retry_action
+
+        # ----------------------------------------------
+        # 2. SEARCH FOR A KNOWN ROUTE
+        # ----------------------------------------------
+
+        known_route = self.find_known_route(
+            current_state
+        )
+
+        if known_route:
+
+            return known_route[0]
+
+        # ----------------------------------------------
+        # 3. IDENTIFY UNEXPLORED ACTIONS
+        # ----------------------------------------------
+
         unknown_actions = []
+
         progress_actions = []
 
         for action in self.actions:
-            predicted_next = self.predict(current_state, action)
-            # 1. If we know an action reaches the goal, take it immediately
-            if predicted_next == self.goal:
-                return action
-            # 2. Track actions not yet tested in this state (Curiosity)
-            if predicted_next == "unknown":
+
+            predicted = self.predict(
+                current_state,
+                action
+            )
+
+            if predicted == "unknown":
+
                 unknown_actions.append(action)
-            # 3. Track actions known to move forward to a new state
-            elif predicted_next != current_state:
+
+            elif predicted != current_state:
+
+                # Do not permanently exclude an action
+                # just because an earlier prediction failed.
+
                 progress_actions.append(action)
 
-        # Prioritize exploring unknown possibilities before repeating dead-ends
+        # ----------------------------------------------
+        # 4. EXPLORE UNKNOWN ACTIONS
+        # ----------------------------------------------
+
         if unknown_actions:
-            return random.choice(unknown_actions)
+
+            return self.rng.choice(
+                unknown_actions
+            )
+
+        # ----------------------------------------------
+        # 5. EXPLORE KNOWN STATE-CHANGING ACTIONS
+        # ----------------------------------------------
+
         if progress_actions:
-            return random.choice(progress_actions)
-        return random.choice(self.actions)
 
-    def learn(self, state, action, predicted_state, actual_state):
-        # Step 6: Learning (Update SimB based on prediction error)
-        self.world_model[(state, action)][actual_state] += 1
-        return predicted_state == actual_state
+            return self.rng.choice(
+                progress_actions
+            )
+
+        # ----------------------------------------------
+        # 6. FALLBACK EXPLORATION
+        # ----------------------------------------------
+
+        return self.rng.choice(
+            self.actions
+        )
+
+    # ======================================================
+    # STEP 5: LEARNING
+    # ======================================================
+
+    def learn(
+        self,
+        state,
+        action,
+        predicted_state,
+        actual_state
+    ):
+
+        key = (state, action)
+
+        previous_total = sum(
+            self.world_model[key].values()
+        )
+
+        # ----------------------------------------------
+        # UPDATE WORLD MODEL
+        # ----------------------------------------------
+
+        self.world_model[key][actual_state] += 1
+
+        # ----------------------------------------------
+        # RECORD OBSERVED STATE
+        # ----------------------------------------------
+
+        self.observed_states.add(actual_state)
+
+        # ----------------------------------------------
+        # RECORD FIRST-TIME TRANSITION DISCOVERY
+        # ----------------------------------------------
+
+        if previous_total == 0:
+
+            self.discovery_events.append((
+                state,
+                action,
+                actual_state
+            ))
+
+        # ----------------------------------------------
+        # EVALUATE PREDICTION
+        # ----------------------------------------------
+
+        accurate = predicted_state == actual_state
+
+        if predicted_state != "unknown":
+
+            self.total_predictions += 1
+
+            if accurate:
+
+                self.correct_predictions += 1
+
+            else:
+
+                self.prediction_errors += 1
+
+                self.state_failures[key] += 1
+
+                # A generic retry is scheduled only when
+                # the environment did not change state.
+
+                if actual_state == state:
+
+                    self.pending_retry = (
+                        state,
+                        action
+                    )
+
+        return accurate
+
+    # ======================================================
+    # STEP 6: MODEL INSPECTION
+    # ======================================================
+
+    def inspect_model(self):
+
+        print("\n==========================================")
+        print("SIMB INTERNAL WORLD MODEL")
+        print("==========================================")
+
+        for (state, action), outcomes in sorted(
+            self.world_model.items()
+        ):
+
+            if not outcomes:
+
+                continue
+
+            print(
+                f"{state:<20} + {action:<14} -> "
+                f"{dict(outcomes)}"
+            )
+
+        print("\n==========================================")
+        print("PREDICTION STATISTICS")
+        print("==========================================")
+
+        print("Predictions:", self.total_predictions)
+
+        print("Correct:", self.correct_predictions)
+
+        print("Prediction errors:", self.prediction_errors)
+
+        if self.total_predictions:
+
+            accuracy = (
+                self.correct_predictions /
+                self.total_predictions
+            ) * 100
+
+            print(
+                f"Prediction accuracy: {accuracy:.2f}%"
+            )
+
+        print(
+            "Model discoveries:",
+            len(self.discovery_events)
+        )
+
+        print(
+            "Retry/replanning events:",
+            self.replans
+        )
+
+        print("\nSTATES OBSERVED BY SIMB:")
+
+        for state in sorted(self.observed_states):
+
+            print("-", state)
+
+        discovered_food_states = sorted(
+            state
+            for state in self.observed_states
+            if state.startswith("eating_")
+        )
+
+        print("\nDistinct food-related states discovered:")
+
+        for state in discovered_food_states:
+
+            print("-", state)
+
+        print(
+            "Total distinct food-related states:",
+            len(discovered_food_states)
+        )
 
 
-# ==========================================
-# Main Emergent Loop (SimB nested inside SimA)
-# ==========================================
+# ==========================================================
+# MAIN EXPERIMENT
+# ==========================================================
+
 def run_iapfe():
-    env = SimA_Environment()
-    actions = ["look_for_food", "grab_apple", "digest", "rest", "wake_up"]
-    agent = SimB_IAPFE_Agent(actions)
 
-    print("=== IAPFE Nested Simulation Started (Goal: reach 'sleeping') ===\n")
+    SEED = 7
 
-    for cycle in range(1, 26):
-        # 1. Perception & 2. Representation
+    MAX_CYCLES = 500
+
+    # Original five-action vocabulary retained.
+
+    actions = [
+        "look_for_food",
+        "grab_apple",
+        "digest",
+        "rest",
+        "wake_up"
+    ]
+
+    # ----------------------------------------------
+    # INITIALIZE INDEPENDENT SYSTEMS
+    # ----------------------------------------------
+
+    env = SimA_Environment(seed=SEED)
+
+    agent = SimB_IAPFE_Agent(
+        actions,
+        seed=SEED + 1
+    )
+
+    # ----------------------------------------------
+    # EXPERIMENT HEADER
+    # ----------------------------------------------
+
+    print("\n==================================================")
+
+    print(" IAPFE NESTED SIMULATION v2.2")
+
+    print(" EXPANDED AUTONOMOUS ENVIRONMENTAL DISCOVERY")
+
+    print("==================================================")
+
+    print("Goal:", agent.goal)
+
+    print("SimA: Expanded hidden environment")
+
+    print("SimB: Empty initial world model")
+
+    print("Resource inventory: HIDDEN")
+
+    print("Resource categories: HIDDEN")
+
+    print("Resource quantities: HIDDEN")
+
+    print("Alternative resource knowledge: NONE")
+
+    print("Action vocabulary:", len(actions))
+
+    print("Maximum cycles:", MAX_CYCLES)
+
+    print("==================================================\n")
+
+    goal_reached = False
+
+    # ==================================================
+    # MAIN INTERACTION LOOP
+    # ==================================================
+
+    for cycle in range(1, MAX_CYCLES + 1):
+
+        # ------------------------------------------
+        # STEP 1: PERCEPTION
+        # ------------------------------------------
+
         raw_obs = env.observe()
+
+        # ------------------------------------------
+        # STEP 2: REPRESENTATION
+        # ------------------------------------------
+
         state = agent.represent(raw_obs)
 
-        # 3. Prediction & 4. Decision (Mental sandbox inside SimB)
-        chosen_action = agent.decide(state)
-        predicted_next = agent.predict(state, chosen_action)
+        # ------------------------------------------
+        # STEP 3: DECISION
+        # ------------------------------------------
 
-        # 5. Action (Execute in SimA)
+        chosen_action = agent.decide(state)
+
+        # ------------------------------------------
+        # STEP 4: PREDICTION
+        # ------------------------------------------
+
+        predicted_next = agent.predict(
+            state,
+            chosen_action
+        )
+
+        # ------------------------------------------
+        # STEP 5: ACTION IN SIMA
+        # ------------------------------------------
+
         actual_next = env.step(chosen_action)
 
-        # 6. Learning (Compare SimB prediction vs SimA reality)
-        accurate = agent.learn(state, chosen_action, predicted_next, actual_next)
-        status = "MATCH" if accurate else "UPDATED MODEL"
+        # ------------------------------------------
+        # STEP 6: LEARNING
+        # ------------------------------------------
 
-        print(f"Cycle {cycle:02d} | State: {state:<9} | Act: {chosen_action:<13} "
-              f"| Pred: {predicted_next:<9} -> Real: {actual_next:<9} [{status}]")
+        # Check whether the outcome is a new observation
+        # BEFORE adding it to SimB's observed-state set.
+
+        new_state_discovered = (
+            actual_next not in agent.observed_states
+        )
+
+        accurate = agent.learn(
+            state,
+            chosen_action,
+            predicted_next,
+            actual_next
+        )
+
+        status = (
+            "MATCH"
+            if accurate
+            else "UPDATED MODEL"
+        )
+
+        # ------------------------------------------
+        # CYCLE OUTPUT
+        # ------------------------------------------
+
+        print(
+            f"Cycle {cycle:03d} | "
+            f"State: {state:<20} | "
+            f"Act: {chosen_action:<14} | "
+            f"Pred: {predicted_next:<20} -> "
+            f"Real: {actual_next:<20} "
+            f"[{status}]"
+        )
+
+        # ------------------------------------------
+        # NEW ENVIRONMENTAL STATE
+        # ------------------------------------------
+
+        if new_state_discovered:
+
+            print(
+                "\n>>> NEW OBSERVABLE STATE DISCOVERED <<<"
+            )
+
+            print(
+                ">>> SimB has encountered an unknown outcome. <<<"
+            )
+
+            print(
+                ">>> Internal world model updated. <<<\n"
+            )
+
+        # ------------------------------------------
+        # PREDICTION ERROR
+        # ------------------------------------------
+
+        if (
+            predicted_next != "unknown"
+            and predicted_next != actual_next
+        ):
+
+            print(
+                "\n>>> PREDICTION ERROR DETECTED <<<"
+            )
+
+            print(
+                ">>> Environmental outcome differed "
+                "from expectation. <<<\n"
+            )
+
+        # ------------------------------------------
+        # GOAL DETECTION
+        # ------------------------------------------
 
         if actual_next == agent.goal:
-            print(f"\n>>> Goal '{agent.goal}' achieved on Cycle {cycle}! <<<\n")
 
+            print(
+                f"\n>>> GOAL '{agent.goal}' "
+                f"ACHIEVED ON CYCLE {cycle}! <<<"
+            )
+
+            goal_reached = True
+
+            break
+
+    # ==================================================
+    # FINAL EXPERIMENT RESULTS
+    # ==================================================
+
+    print("\n==================================================")
+
+    print("EXPERIMENT RESULTS")
+
+    print("==================================================")
+
+    print("Goal achieved:", goal_reached)
+
+    print("Total cycles:", cycle)
+
+    print("Maximum cycle budget:", MAX_CYCLES)
+
+    # ----------------------------------------------
+    # SIMB MODEL INSPECTION
+    # ----------------------------------------------
+
+    agent.inspect_model()
+
+    # ==================================================
+    # SIMA PRIVATE ENVIRONMENT AUDIT
+    # ==================================================
+
+    print("\n==========================================")
+
+    print("SIMA PRIVATE ENVIRONMENT AUDIT")
+
+    print("(NOT ACCESSIBLE TO SIMB)")
+
+    print("==========================================")
+
+    print("\nInitial inventory:")
+
+    for resource, quantity in env.initial_resources.items():
+
+        print(f"{resource}: {quantity}")
+
+    print("\nResources consumed:")
+
+    for resource in env.initial_resources:
+
+        print(
+            f"{resource}: "
+            f"{env.total_consumed[resource]}"
+        )
+
+    print("\nResources remaining:")
+
+    for resource, quantity in env.resources.items():
+
+        print(f"{resource}: {quantity}")
+
+    print("\nHidden meals remaining:")
+
+    print(env.meals_remaining)
+
+    print("\nTotal environmental interactions:")
+
+    print(env.step_count)
+
+    print("\n==========================================")
+
+    print("SIMULATION COMPLETE")
+
+    print("==========================================")
+
+
+# ==========================================================
+# EXECUTION
+# ==========================================================
 
 if __name__ == "__main__":
+
     run_iapfe()

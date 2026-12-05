@@ -1,437 +1,891 @@
-# IAPFE WORLD MODEL v5.1
-# Dynamic symbolic operators + private simulation
-#
-# Pure Python. No external packages. Pydroid 3 compatible.
-#
-# Version 5.1 changes:
-#   - Operator records learned preconditions and effects.
-#   - Operators are learned from before/after symbolic differences.
-#   - DynamicPrivateSimulator has no farming-specific effect logic.
-#   - Multiple operators may exist for the same action.
-#   - SimB can run imagined rollouts using only learned operators.
+#!/usr/bin/env python3
 # ============================================================
-
-import random
-from dataclasses import dataclass
+# IAPFE-W v8  -  knowledge-graph world model + ABDUCTION
+# Pure Python 3, no packages. Pydroid 3 compatible.
+#
+#  SimA  "Homestead": a hidden world with places, farming, a market,
+#        crafting, hunger, weather, tool wear and an energy budget.
+#        SimB never reads its variables. It sees only fact sets.
+#  SimB  learns a weighted KNOWLEDGE GRAPH (facts, actions, rules,
+#        timers, latent variables) from before/after observations:
+#          induction : rules, preconditions, lifted schemas, clocks
+#          abduction : when induction hits a contradiction it
+#                      INVENTS hidden causes (latent resource, wear,
+#                      gated growth timers, weather precursors),
+#                      ranks them (inference to best explanation),
+#                      then tests them by predicting before acting.
+#  Layout kept from v7 (terminal commands). New: hyp nmd cis graph
+#  why trace.   Run:  python iapfe_w.py   |   python iapfe_w.py demo
+# ============================================================
+import random, sys, json, os, math, textwrap, bisect
 from collections import Counter, defaultdict
 
+W = 62
+SAVE = "iapfe_w_brain.json"
+FZ = frozenset()
+
+def fs(f): return f[0] + "(" + ",".join(f[1:]) + ")"
+def fset(s): return " ".join(fs(f) for f in sorted(s)) or "-"
+def L(a): return " ".join(a)
+def wr(s, ind="  "): return "\n".join(textwrap.wrap(s, W, initial_indent=ind, subsequent_indent=ind + "  ")) or ind
+def pr(s=""): print(s)
+def rule(c="-"): pr(c * W)
 
 # ------------------------------------------------------------
-# Symbolic facts
+# SimA : HOMESTEAD  (hidden ground truth)
 # ------------------------------------------------------------
+LOCS = ['home', 'field', 'forest', 'river', 'market']
+ADJ = {'home': ['field', 'forest', 'market', 'river'], 'field': ['home'], 'forest': ['home'],
+       'river': ['home'], 'market': ['home']}
+PRICES = {'seed': 1, 'hoe': 3, 'bucket': 2, 'axe': 3, 'wood': 1}
 
-@dataclass(frozen=True)
-class Predicate:
-    name: str
-    args: tuple = ()
+class SimA:
+    def __init__(s, seed=None):
+        s.rng = random.Random(seed); s.reset()
+    def reset(s):
+        s.t = 0; s.loc = 'home'; s.inv = Counter({'coin': 6}); s.energy = 10; s.hunger = 2
+        s.tilled = False; s.crop = None; s.growth = 0; s.wet = 0
+        s.cloud = 0; s.rain = 0; s.fire = 0; s.axe_uses = 0; s.base = 3; s.sold = 0
+    def price(s): return max(1, s.base + 1 - s.sold)
+    def band(s):
+        p = s.price(); return 'low' if p <= 2 else 'mid' if p <= 4 else 'high'
+    def obs(s):
+        f = {('at', 'agent', s.loc)}
+        for k, v in s.inv.items():
+            if v >= 1: f.add(('has', 'agent', k))
+            if v >= 2: f.add(('has2', 'agent', k))
+            if v >= 4: f.add(('has4', 'agent', k))
+            if v >= 8: f.add(('has8', 'agent', k))
+        if s.tilled: f.add(('soil', 'field', 'tilled'))
+        if s.wet > 0: f.add(('soil', 'field', 'wet'))
+        if s.crop: f.add(('crop', 'field', s.crop))
+        f.add(('price', 'wheat', s.band()))
+        if s.fire > 0: f.add(('fire', 'home', 'lit'))
+        if s.cloud > 0: f.add(('sky', 'world', 'cloudy'))
+        f.add(('phase', 'world', 'night' if s.t % 24 >= 16 else 'day'))
+        if s.hunger >= 8: f.add(('need', 'agent', 'hungry'))
+        return frozenset(f)
+    def spend(s, n=1):
+        if s.energy < n: return False
+        s.energy -= n; return True
+    def step(s, a):
+        v = a[0]; o = a[1] if len(a) > 1 else None; I = s.inv
+        if v == 'go' and o in ADJ.get(s.loc, []): s.loc = o
+        elif v == 'buy' and s.loc == 'market' and o in PRICES and I['coin'] >= PRICES[o]:
+            I['coin'] -= PRICES[o]; I[o] += 1
+        elif v == 'sell' and s.loc == 'market' and o in ('wheat', 'bread', 'wood') and I[o] > 0:
+            I[o] -= 1; I['coin'] += s.price() if o == 'wheat' else 4 if o == 'bread' else 1
+            if o == 'wheat': s.sold += 1
+        elif v == 'chop' and o == 'tree' and s.loc == 'forest' and I['axe'] > 0 and s.spend():
+            I['wood'] += 2; s.axe_uses += 1
+            if s.axe_uses >= 4: I['axe'] -= 1; s.axe_uses = 0      # hidden tool wear
+        elif v == 'fetch' and o == 'water' and s.loc == 'river' and I['bucket'] > 0 and s.spend(): I['water'] += 1
+        elif v == 'forage' and o == 'berries' and s.loc == 'forest' and s.spend(): I['berries'] += 1
+        elif v == 'till' and o == 'soil' and s.loc == 'field' and I['hoe'] > 0 and not s.tilled and s.spend(): s.tilled = True
+        elif v == 'plant' and o == 'seed' and s.loc == 'field' and I['seed'] > 0 and s.tilled and s.crop is None and s.spend():
+            I['seed'] -= 1; s.crop = 'seeded'; s.growth = 0
+        elif v == 'water' and o == 'crop' and s.loc == 'field' and I['water'] > 0 and s.spend():
+            I['water'] -= 1; s.wet = 6
+        elif v == 'harvest' and o == 'crop' and s.loc == 'field' and s.crop == 'ripe' and s.spend():
+            I['wheat'] += 3; I['seed'] += 1; s.crop = None; s.growth = 0
+        elif v == 'light' and o == 'fire' and s.loc == 'home' and I['wood'] > 0: I['wood'] -= 1; s.fire = 10
+        elif v == 'bake' and o == 'bread' and s.loc == 'home' and s.fire > 0 and I['wheat'] >= 2 and s.spend():
+            I['wheat'] -= 2; I['bread'] += 1
+        elif v == 'eat' and o in ('bread', 'berries') and I[o] > 0:
+            I[o] -= 1; s.hunger = max(0, s.hunger - (6 if o == 'bread' else 3))
+        elif v == 'sleep' and s.loc == 'home':
+            s.energy = 10
+            for _ in range(7): s.tick()
+        s.tick(); return s.obs()
+    def tick(s):
+        s.t += 1; s.hunger = min(14, s.hunger + 1)
+        if s.hunger >= 12: s.energy = max(0, s.energy - 1)
+        if s.fire > 0: s.fire -= 1
+        if s.wet > 0:
+            s.wet -= 1
+            if s.crop:
+                s.growth += 1
+                if s.crop == 'seeded' and s.growth >= 4: s.crop = 'sprout'
+                elif s.crop == 'sprout' and s.growth >= 8: s.crop = 'ripe'
+        if s.cloud > 0:
+            s.cloud -= 1
+            if s.cloud == 0: s.rain = 3
+        elif s.rain > 0: s.rain -= 1; s.wet = 6
+        elif s.rng.random() < 0.06: s.cloud = 2
+        if s.t % 12 == 0: s.base = min(4, max(2, s.base + s.rng.choice([-1, 0, 1])))
+        if s.t % 6 == 0 and s.sold > 0: s.sold -= 1
+    def god(s):
+        return ("t=%d loc=%s energy=%d hunger=%d wet=%d growth=%d crop=%s\n  cloud=%d rain=%d fire=%d axe_uses=%d "
+                "base=%d sold=%d\n  inv=%s" % (s.t, s.loc, s.energy, s.hunger, s.wet, s.growth, s.crop, s.cloud, s.rain,
+                                                s.fire, s.axe_uses, s.base, s.sold, {k: v for k, v in s.inv.items() if v}))
 
-    def __str__(self):
-        if not self.args:
-            return self.name
-        return self.name + "(" + ",".join(str(x) for x in self.args) + ")"
-
+ACTIONS = ([('wait',), ('sleep',)] + [('go', x) for x in LOCS + ['moon']]
+           + [('buy', x) for x in ('seed', 'hoe', 'bucket', 'axe', 'wood', 'bread')]
+           + [('sell', x) for x in ('wheat', 'bread', 'wood', 'seed')]
+           + [('chop', 'tree'), ('fetch', 'water'), ('forage', 'berries'), ('till', 'soil'), ('plant', 'seed'),
+              ('water', 'crop'), ('harvest', 'crop'), ('light', 'fire'), ('bake', 'bread'),
+              ('eat', 'bread'), ('eat', 'berries'), ('eat', 'wheat')])
+GOALS = [('has', 'agent', 'wheat'), ('has', 'agent', 'bread'), ('crop', 'field', 'ripe'), ('has', 'agent', 'wood'),
+         ('fire', 'home', 'lit'), ('has8', 'agent', 'coin'), ('has', 'agent', 'hoe'), ('has', 'agent', 'bucket'),
+         ('has', 'agent', 'axe'), ('has', 'agent', 'seed'), ('soil', 'field', 'wet'), ('crop', 'field', 'sprout')]
 
 # ------------------------------------------------------------
-# Operator learned from transitions
+# Knowledge graph
 # ------------------------------------------------------------
+class KG:
+    def __init__(s):
+        s.kind = {}; s.meta = {}; s.out = defaultdict(list); s.inn = defaultdict(list)
+    def node(s, i, k, **m): s.kind[i] = k; s.meta[i] = m
+    def edge(s, u, v, k, w=1.0):
+        s.out[u].append((v, k, w)); s.inn[v].append((u, k, w))
+    def relevance(s, goal, hops=7, decay=0.72):
+        act = {goal: 1.0}; fr = {goal}
+        for _ in range(hops):
+            nx = set()
+            for v in fr:
+                for u, k, w in s.inn.get(v, []):
+                    if k in ('neg', 'gates'): continue
+                    y = act[v] * decay * max(w, 0.25)
+                    if y > act.get(u, 0) + 1e-9: act[u] = y; nx.add(u)
+            fr = nx
+        return act
 
-@dataclass
-class Operator:
-    """A symbolic action model compiled from observed transitions."""
+class Op:
+    def __init__(s, a, pre, add, dele, ev):
+        s.a, s.pre, s.add, s.dele, s.ev = a, pre, add, dele, ev
+        s.con = 0; s.core = FZ; s.nopre = FZ; s.ever = FZ; s.pidx = []; s.rem = []; s.last = 0
+    conf = property(lambda s: s.ev / (s.ev + s.con + 1.0))
 
-    action: tuple
-    preconditions: frozenset
-    add_effects: frozenset
-    delete_effects: frozenset
-    evidence: int = 1
-    contradictions: int = 0
+class Ent:
+    def __init__(s, a, pre, ppre, add, dele, src, conf, ev, tag="", tog=FZ, nopre=FZ, fail=0.0):
+        s.a, s.pre, s.ppre, s.add, s.dele, s.src, s.conf, s.ev, s.tag, s.tog, s.nopre, s.fail = \
+            a, pre, ppre, add, dele, src, conf, ev, tag, tog, nopre, fail
 
-    @property
-    def confidence(self):
-        total = self.evidence + self.contradictions
-        return self.evidence / float(total) if total else 0.0
+class Sch:
+    def __init__(s, verb, pre, add, dele, members):
+        s.verb, s.pre, s.add, s.dele, s.members = verb, pre, add, dele, members
+        s.ev = sum(members.values())
+    conf = property(lambda s: s.ev / (s.ev + 2.0))
+    name = lambda s: s.verb + "(?x)"
 
-    def applicable(self, state):
-        return self.preconditions.issubset(state)
-
-    def apply(self, state):
-        if not self.applicable(state):
-            return None
-        result = set(state)
-        result.difference_update(self.delete_effects)
-        result.update(self.add_effects)
-        return frozenset(result)
-
-    def describe(self):
-        pre = " AND ".join(sorted(map(str, self.preconditions))) or "TRUE"
-        add = " AND ".join(sorted(map(str, self.add_effects))) or "NONE"
-        delete = " AND ".join(sorted(map(str, self.delete_effects))) or "NONE"
-        return (
-            "ACTION " + str(self.action) + "\n"
-            "  IF: " + pre + "\n"
-            "  ADD: " + add + "\n"
-            "  DELETE: " + delete + "\n"
-            "  evidence=" + str(self.evidence) +
-            " confidence=" + format(self.confidence, ".2f")
-        )
-
+def lift(fs_, c): return frozenset(tuple('?x' if (i > 0 and x == c) else x for i, x in enumerate(f)) for f in fs_)
+def ground(fs_, c): return frozenset(tuple(c if x == '?x' else x for x in f) for f in fs_)
 
 # ------------------------------------------------------------
-# Symbolic encoder
+# SimB : the brain (induction + abduction, all derived from the log)
 # ------------------------------------------------------------
+class Brain:
+    def __init__(s):
+        s.tr = []; s.cur_ep = 1; s.timers = []; s.hyps = []; s.alts = {}
+        s.exo = set(); s.own = set(); s.toggles = set(); s.ops = []; s.schemas = []
+        s.ent = defaultdict(list); s.adders = defaultdict(list); s.nsamp = Counter(); s.seen = {}
+        s.clock = {}; s.effs = []; s.epstart = []; s.g = None; s._gn = -1
+        s.rebuild(True)
 
-class SymbolicEncoder:
-    """Converts public observations into stable symbolic world facts."""
+    def add(s, b, a, af, Tb, Ta):
+        s.tr.append((b, tuple(a), af, len(s.tr) + 1, Tb, Ta, s.cur_ep)); s.rebuild()
 
-    def encode(self, observation):
-        facts = set()
+    def eff(s, b, a, af):
+        ex, own = s.exo, s.own
+        ad = frozenset(f for f in af - b if (f, '+') not in ex or (a, (f, '+')) in own)
+        de = frozenset(f for f in b - af if (f, '-') not in ex or (a, (f, '-')) in own)
+        return ad, de
 
-        for need in observation.get("needs", ()):
-            facts.add(Predicate("need", ("agent", need)))
-
-        for obj in observation.get("visible", ()):
-            facts.add(Predicate("visible", ("world", obj)))
-
-        for obj in observation.get("inventory_hint", ()):
-            facts.add(Predicate("has", ("agent", obj)))
-
-        facts.add(Predicate("plot", ("soil", observation.get("plot", "unknown"))))
-        return frozenset(facts)
-
-
-# ------------------------------------------------------------
-# Before/after operator learner
-# ------------------------------------------------------------
-
-class BeforeAfterOperatorLearner:
-    """Learns concrete symbolic operators from transitions.
-
-    For each action and observed effect signature, it stores:
-
-        preconditions = facts present before every matching example
-        add_effects   = facts newly present after the action
-        delete_effects= facts removed after the action
-
-    Preconditions are intersected across repeated examples. This removes
-    accidental context such as hunger or unrelated visible objects.
-    """
-
-    def __init__(self, encoder=None):
-        self.encoder = encoder or SymbolicEncoder()
-        self.operators = defaultdict(list)
-        self.samples = Counter()
+    # ---------- INDUCTION ----------
+    def rebuild(s, force=False):
+        tr = s.tr; ex = set(); acts = defaultdict(set); solo = Counter(); ntr = Counter()
+        for b, a, af, i, Tb, Ta, ep in tr:
+            C = [(f, '+') for f in af - b] + [(f, '-') for f in b - af]
+            ntr[a] += 1
+            sw = len(C) == 2 and C[0][0][0] == C[1][0][0] and C[0][1] != C[1][1]
+            for k in C:
+                acts[k].add(a)
+                if len(C) == 1 or sw: solo[k] += 1
+            if a == ('wait',): ex |= set(C)               # `wait` is the null probe
+        # world facts that change under >=3 different actions, alone, regardless of action
+        ex |= {k for k in acts if k[0][1] != 'agent' and len(acts[k]) >= 3 and solo[k] >= 2}
+        occ = defaultdict(Counter)
+        for b, a, af, i, Tb, Ta, ep in tr:
+            if a == ('wait',): continue
+            for f in af - b:
+                if (f, '+') in ex: occ[a][(f, '+')] += 1
+            for f in b - af:
+                if (f, '-') in ex: occ[a][(f, '-')] += 1
+        s.own = {(a, k) for a, c in occ.items() for k, v in c.items() if v >= 2 and v / ntr[a] >= 0.35}
+        s.exo = ex; s.toggles = {f for f, d in ex if (f, '-' if d == '+' else '+') in ex}
+        s.effs = []; s.epstart = []; groups = defaultdict(list); allt = defaultdict(list)
+        s.nsamp = Counter(); s.seen = {}; clock = defaultdict(list); last_ep = None; st = 0
+        for k, (b, a, af, i, Tb, Ta, ep) in enumerate(tr):
+            if ep != last_ep: st = k; last_ep = ep
+            s.epstart.append(st); s.nsamp[a] += 1
+            for f in b | af: s.seen.setdefault(f, i)
+            ad, de = s.eff(b, a, af) if a != ('wait',) else (FZ, FZ)
+            s.effs.append((ad, de))
+            for f in af - b:
+                if (f, '+') in ex and (a, (f, '+')) not in s.own: clock[(f, '+')].append(Ta)
+            for f in b - af:
+                if (f, '-') in ex and (a, (f, '-')) not in s.own: clock[(f, '-')].append(Ta)
+            if a == ('wait',): continue
+            allt[a].append((b, ad, de, i))
+            if ad or de: groups[(a, ad, de)].append((b, i))
+        s.clock = clock
+        ops = []
+        for (a, ad, de), lst in groups.items():
+            bs = [x[0] for x in lst]
+            o = Op(a, frozenset.intersection(*bs), ad, de, len(bs))
+            o.pidx = [x[1] for x in lst]; o.ever = frozenset().union(*bs); o.last = o.pidx[-1]
+            negs = [(b, i) for b, ad2, de2, i in allt[a] if (ad2, de2) != (ad, de)]
+            o.core = s.essential(o, [x[0] for x in negs])
+            syms = (set(a[1:]) | {x for f in ad | de for x in f[1:]}) - {'agent', 'world'}
+            rem = [(b, i) for b, i in negs if o.pre <= b]; nop = set()
+            while rem:                       # negative preconditions (facts that must be ABSENT)
+                pool = set().union(*[b for b, i in rem]) - o.ever - s.toggles
+                cand = [(sum(1 for b, i in rem if f in b), str(f), f) for f in pool if any(x in syms for x in f[1:])]
+                if not cand: break
+                k2, _, best = max(cand)
+                if k2 == 0: break
+                nop.add(best); rem = [(b, i) for b, i in rem if best not in b]
+            o.nopre = frozenset(nop); o.rem = [i for b, i in rem]; o.con = len(rem); ops.append(o)
+        s.ops = sorted(ops, key=lambda o: (o.a, -o.ev))
+        s.make_schemas()
+        if force or len(tr) % 12 == 0: s.abduce()
+        s.index()
 
     @staticmethod
-    def difference(before, after):
-        added = frozenset(after - before)
-        deleted = frozenset(before - after)
-        return added, deleted
+    def essential(o, negb):
+        core = set(); rem = [n for n in negb if not o.pre <= n]
+        while rem:
+            cand = [(sum(1 for n in rem if f not in n), str(f), f) for f in o.pre - core]
+            if not cand: break
+            k, _, best = max(cand)
+            if k == 0: break
+            core.add(best); rem = [n for n in rem if best in n]
+        return frozenset(core)
+
+    def make_schemas(s):
+        g = defaultdict(dict)
+        for o in s.ops:
+            if len(o.a) != 2 or o.ev < 2: continue
+            c = o.a[1]
+            key = (o.a[0], lift(o.core, c), lift(o.add, c), lift(o.dele, c))
+            g[key][c] = g[key].get(c, 0) + o.ev
+        s.schemas = [Sch(k[0], k[1], k[2], k[3], m) for k, m in g.items() if len(m) >= 2]
+
+    def index(s):
+        s.ent = defaultdict(list); s.adders = defaultdict(list)
+        def put(e):
+            s.ent[e.a].append(e)
+            for f in e.add: s.adders[f].append(e)
+        for o in s.ops:
+            put(Ent(o.a, o.pre - s.toggles, o.core - s.toggles, o.add, o.dele, 'ground', o.conf, o.ev, "",
+                    frozenset(o.core & s.toggles), o.nopre, o.con / (o.ev + o.con + 1e-9)))
+        for a in ACTIONS:           # zero-shot: lifted schemas instantiate on rarely tried actions
+            if len(a) == 2 and s.nsamp[a] < 2:
+                for sc in s.schemas:
+                    if sc.verb != a[0]: continue
+                    pre = ground(sc.pre, a[1]) - s.toggles
+                    put(Ent(a, pre, pre, ground(sc.add, a[1]), ground(sc.dele, a[1]), 'schema', sc.conf * 0.6, sc.ev,
+                            sc.name(), FZ, FZ, 0.4))
+        for i, t in enumerate(s.timers):   # growth / weather timers become planner entries on `wait`
+            pre = frozenset({t['c']} | ({t['g']} if t['g'] else set()))
+            put(Ent(('wait',), pre, pre, t['add'], t['del'], 'timer', max(0.2, 1 - t['cv']), t['n'], "timer#%d" % i))
+
+    def predict(s, state, a):
+        c = [e for e in s.ent.get(a, []) if e.src != 'timer' and e.pre <= state and not (e.nopre & state)]
+        base = None
+        if c:
+            c.sort(key=lambda e: (e.src != 'ground', -len(e.pre), -e.conf)); base = c[0]
+        for h in s.hyps:                       # abduced latent variables override
+            if h['kind'] == 'resource' and base and a in h['S'] and s.res_now(h) >= h['theta']:
+                return Ent(a, FZ, FZ, FZ, FZ, 'abduced', h['score'], 0, 'energy', fail=1.0)
+            if h['kind'] == 'wear' and base and h['a'] == a and s.wear_now(h) >= h['theta']:
+                return Ent(a, base.pre, base.ppre, base.add, base.dele | {h['f']}, 'abduced', h['score'], 0, 'wear')
+        return base
+
+    def nzs(s, m): return bool(s.effs[m][0] or s.effs[m][1])
+
+    def res_now(s, h, k=None):
+        tr = s.tr; cnt = 0
+        for m in range((len(tr) if k is None else k) - 1, -1, -1):
+            if tr[m][6] != s.cur_ep and k is None: break
+            b, a = tr[m][0], tr[m][1]
+            if a == h['b'] and (h['q'] is None or h['q'] in b): break
+            if a in h['S'] and s.nzs(m): cnt += 1
+        return cnt
+
+    def wear_now(s, h):
+        tr = s.tr; cnt = 0
+        for m in range(len(tr) - 1, -1, -1):
+            if tr[m][6] != s.cur_ep: break
+            if h['f'] in tr[m][2] - tr[m][0]: break
+            if tr[m][1] == h['a'] and s.nzs(m): cnt += 1
+        return cnt
+
+    # ---------- planner (means-ends over the graph's rules + timers) ----------
+    def plan(s, goal, state):
+        s.nodes = 0
+        r = s.achieve(goal, state, 0, FZ)
+        return r[0] if r else None
+
+    def achieve(s, f, st, d, stack):
+        if f in st: return [], st
+        s.nodes += 1
+        if d > 18 or f in stack or s.nodes > 4000: return None
+        cands = sorted((e for e in s.adders.get(f, []) if f not in e.dele),
+                       key=lambda e: (-e.conf, len(e.ppre)))
+        for e in cands[:5]:
+            plan, cur, ok = [], st, True
+            for _ in range(3):
+                for p in sorted(e.ppre, key=str):
+                    if p in cur: continue
+                    r = s.achieve(p, cur, d + 1, stack | {f})
+                    if r is None: ok = False; break
+                    plan += r[0]; cur = r[1]
+                if not ok or e.ppre <= cur: break
+            if not ok or not e.ppre <= cur: continue
+            nxt = (cur - e.dele) | e.add
+            if f in nxt: return plan + [e], nxt
+        return None
+
+    # ---------- ABDUCTION ----------
+    def abduce(s):
+        s.timers = s.find_timers()
+        s.hyps, s.alts = s.find_latents()
+
+    def find_timers(s):
+        """Delayed exogenous effects: trigger fact -> (optionally gated) dwell time -> new fact."""
+        tr = s.tr; ev = defaultdict(list); out = []
+        for k, (b, a, af, i, Tb, Ta, ep) in enumerate(tr):
+            for f in af - b:
+                if (f, '+') in s.exo and (a, (f, '+')) not in s.own: ev[f].append(k)
+        for u, ks in ev.items():
+            if len(ks) < 2: continue
+            per = []
+            for k in ks:
+                d = {}
+                for m in range(max(s.epstart[k], k - 14), k):
+                    for f in tr[m][2] - tr[m][0]: d[f] = m
+                per.append((k, d))
+            cnt = Counter(c for k, d in per for c in d if c != u)
+            best = None
+            for c, v in cnt.items():
+                if v < max(2, 0.6 * len(ks)): continue
+                dw = [tr[k][5] - tr[d[c]][5] for k, d in per if c in d]
+                mean = sum(dw) / len(dw)
+                if mean <= 0: continue
+                sd = math.sqrt(sum((x - mean) ** 2 for x in dw) / len(dw)); cv = sd / mean
+                rec = (cv, -len(dw), str(c))
+                if best is None or rec < best[0]: best = (rec, c, dw, mean, sd, cv)
+            if not best: continue
+            _, c, dw, mean, sd, cv = best; g = None; usable = [(k, d) for k, d in per if c in d]
+            gc = Counter(f for k, d in usable for m in range(d[c] + 1, k + 1) for f in tr[m][0])
+            gbest = None
+            for gf, v in gc.items():
+                if gf in (c, u) or v < 1: continue
+                gd = [sum(tr[m][5] - tr[m][4] for m in range(d[c] + 1, k + 1) if gf in tr[m][0]) for k, d in usable]
+                if sum(1 for x in gd if x > 0) < len(gd): continue
+                gm = sum(gd) / len(gd)
+                gsd = math.sqrt(sum((x - gm) ** 2 for x in gd) / len(gd)); gcv = gsd / gm
+                rec = (gcv, str(gf))
+                if gbest is None or rec < gbest[0]: gbest = (rec, gf, gm, gsd, gcv)
+            if gbest and (gbest[4] < 0.6 * cv or (cv > 0.2 and gbest[4] <= 0.2)):
+                g, mean, sd, cv = gbest[1], gbest[2], gbest[3], gbest[4]
+            n = len(usable)
+            if not ((n >= 2 and cv <= 0.2) or (n >= 3 and cv <= 0.4)): continue
+            adds = dels = None
+            for k in ks:
+                b, a, af = tr[k][0], tr[k][1], tr[k][2]
+                A = frozenset(f for f in af - b if (f, '+') in s.exo and (a, (f, '+')) not in s.own)
+                D = frozenset(f for f in b - af if (f, '-') in s.exo and (a, (f, '-')) not in s.own)
+                adds = A if adds is None else adds & A; dels = D if dels is None else dels & D
+            if u not in adds: continue
+            out.append({'u': u, 'c': c, 'g': g, 'mean': mean, 'sd': sd, 'cv': cv, 'n': n, 'add': adds, 'del': dels or FZ})
+        return out
 
     @staticmethod
-    def effect_signature(added, deleted):
-        return frozenset(added), frozenset(deleted)
+    def best_split(vals, lab):
+        nN = sum(lab); nP = len(lab) - nN
+        if not nN or not nP: return 0.0, 0
+        best = (0.0, 0)
+        for th in sorted({v for v, l in zip(vals, lab) if l}):
+            if th <= 0: continue
+            tp = sum(1 for v, l in zip(vals, lab) if l and v >= th)
+            tn = sum(1 for v, l in zip(vals, lab) if (not l) and v < th)
+            ba = (tp / nN + tn / nP) / 2
+            if ba > best[0] + 1e-9: best = (ba, th)
+        return best
 
-    def learn_transition(self, before_observation, action, after_observation):
-        before = self.encoder.encode(before_observation)
-        after = self.encoder.encode(after_observation)
-        return self.learn_symbolic_transition(before, action, after)
+    def find_latents(s):
+        tr = s.tr; n = len(tr); hyps = []; alts = {}
+        nz = [bool(ad or de) for ad, de in s.effs]
+        # ---- (A) hidden depletable resource: failures with identical visible context ----
+        P = set(); N = set()
+        for o in s.ops:
+            if o.con > 0:
+                P.update(i - 1 for i in o.pidx); N.update(i - 1 for i in o.rem if not nz[i - 1])
+        P -= N
+        if len(N) >= 3 and len(P) >= 3:
+            pts = sorted(P | N); lab = [k in N for k in pts]
+            acts = sorted({tr[k][1] for k in range(n) if nz[k]})
+            pref = {}
+            for a in acts:
+                p = [0] * (n + 1)
+                for k in range(n): p[k + 1] = p[k] + (1 if (tr[k][1] == a and nz[k]) else 0)
+                pref[a] = p
+            by = defaultdict(list)
+            for k in range(n): by[tr[k][1]].append(k)
+            cands = []
+            for b, idx in by.items():
+                if sum(1 for k in idx if nz[k]) > 0.5 * len(idx): continue      # restorer is silent
+                for q in [None] + sorted({f for k in idx for f in tr[k][0] if f[0] == 'at'}, key=str):
+                    ei = [k for k in idx if q is None or q in tr[k][0]]
+                    if not ei: continue
+                    tab = []
+                    for k in pts:
+                        j = bisect.bisect_left(ei, k) - 1
+                        st0 = ei[j] + 1 if j >= 0 and ei[j] >= s.epstart[k] else s.epstart[k]
+                        tab.append({a: pref[a][k] - pref[a][st0] for a in acts})
+                    S = set(acts); ba, th = s.best_split([sum(r[a] for a in S) for r in tab], lab)
+                    cands.append((ba, b, q, tab, th))
+            cands.sort(key=lambda c: -c[0]); final = []
+            for ba, b, q, tab, th in cands[:4]:
+                S = set(acts)
+                while len(S) > 1:
+                    bestg = None
+                    for a in list(S):
+                        S2 = S - {a}; ba2, th2 = s.best_split([sum(r[x] for x in S2) for r in tab], lab)
+                        if ba2 >= ba - 1e-9 and (bestg is None or ba2 > bestg[0]): bestg = (ba2, th2, a)
+                    if not bestg: break
+                    ba, th = bestg[0], bestg[1]; S.discard(bestg[2])
+                final.append((ba, -len(S), b, q, frozenset(S), th))
+            final.sort(reverse=True)
+            alts['resource'] = [(f[0] * min(1, (len(P) + len(N)) / 12.0),
+                                 "restore=%s%s count{%d acts}>=%d" % (L(f[2]), "@" + fs(f[3]) if f[3] else "", -f[1], f[5]))
+                                for f in final[:3]]
+            if final and final[0][0] >= 0.88 and final[0][5] > 0:
+                ba, _, b, q, S, th = final[0]
+                hyps.append({'kind': 'resource', 'b': b, 'q': q, 'S': S, 'theta': th, 'ba': ba, 'nP': len(P), 'nN': len(N),
+                             'score': round(ba * min(1, (len(P) + len(N)) / 12.0), 3)})
+        # ---- (B) tool wear: a possession vanishes after N uses of an action ----
+        walts = []
+        for a in {tr[k][1] for k in range(n) if nz[k]}:
+            ks = [k for k in range(n) if tr[k][1] == a and nz[k]]
+            if len(ks) < 4: continue
+            facts = {f for k in ks for f in tr[k][0] if f[0] == 'has'}
+            for f in facts:
+                if sum(1 for k in ks if f in tr[k][0]) < 0.9 * len(ks): continue
+                Nk = [k for k in ks if f in tr[k][0] and f not in tr[k][2]]
+                if len(Nk) < 2 or len(Nk) > 0.6 * len(ks) or len(ks) - len(Nk) < 2: continue
+                rises = [m for m in range(n) if f in tr[m][2] - tr[m][0]]
+                vals = []
+                for k in ks:
+                    j = bisect.bisect_left(rises, k) - 1
+                    r0 = rises[j] if j >= 0 and rises[j] >= s.epstart[k] else s.epstart[k] - 1
+                    vals.append(bisect.bisect_left(ks, k) - bisect.bisect_right(ks, r0))
+                ba, th = s.best_split(vals, [k in Nk for k in ks])
+                if ba >= 0.9 and th > 0:
+                    sc = round(ba * min(1, len(ks) / 8.0), 3); walts.append((sc, "%s wears out %s after %d uses" % (L(a), fs(f), th)))
+                    hyps.append({'kind': 'wear', 'a': a, 'f': f, 'theta': th, 'ba': ba, 'nP': len(ks) - len(Nk), 'nN': len(Nk), 'score': sc})
+        if walts: alts['wear'] = sorted(walts, reverse=True)[:3]
+        hyps.sort(key=lambda h: -h['score'])
+        return hyps, alts
 
-    def learn_symbolic_transition(self, before, action, after):
-        added, deleted = self.difference(before, after)
-        signature = self.effect_signature(added, deleted)
-        self.samples[(action, signature)] += 1
+    # ---------- graph view ----------
+    def graph(s):
+        if s.g is not None and s._gn == len(s.tr): return s.g
+        g = KG()
+        for f in s.seen: g.node('f:' + fs(f), 'fact')
+        for a in ACTIONS: g.node('a:' + L(a), 'action')
+        for i, o in enumerate(s.ops):
+            r = 'r:%d' % i; g.node(r, 'rule', conf=o.conf, ev=o.ev, con=o.con)
+            g.edge('a:' + L(o.a), r, 'perf', o.conf)
+            for f in o.core: g.edge('f:' + fs(f), r, 'req', 1.0)
+            for f in o.nopre: g.edge('f:' + fs(f), r, 'neg', 1.0)
+            for f in o.add: g.edge(r, 'f:' + fs(f), 'add', o.conf)
+            for f in o.dele: g.edge(r, 'f:' + fs(f), 'del', o.conf)
+        for i, t in enumerate(s.timers):
+            r = 't:%d' % i; g.node(r, 'timer', cv=t['cv']); g.edge('a:wait', r, 'perf', 1 - t['cv'])
+            g.edge('f:' + fs(t['c']), r, 'trig', 1.0)
+            if t['g']: g.edge('f:' + fs(t['g']), r, 'gate', 1.0)
+            for f in t['add']: g.edge(r, 'f:' + fs(f), 'emit', 1 - t['cv'])
+        for i, h in enumerate(s.hyps):
+            r = 'h:%d' % i; g.node(r, 'latent', kind=h['kind'], score=h['score'])
+            if h['kind'] == 'resource':
+                g.edge('a:' + L(h['b']), r, 'restores', h['score'])
+                for a in h['S']: g.edge(r, 'a:' + L(a), 'gates', h['score'])
+            else: g.edge(r, 'a:' + L(h['a']), 'gates', h['score'])
+        s.g = g; s._gn = len(s.tr); return g
 
-        candidates = self.operators[action]
-        matching = None
-        for operator in candidates:
-            if (operator.add_effects, operator.delete_effects) == signature:
-                matching = operator
-                break
-
-        if matching is None:
-            matching = Operator(
-                action=tuple(action),
-                preconditions=frozenset(before),
-                add_effects=added,
-                delete_effects=deleted,
-                evidence=1,
-            )
-            candidates.append(matching)
-        else:
-            # A fact is a robust precondition only if it appeared before
-            # every observation producing this same effect signature.
-            matching.preconditions = frozenset(
-                matching.preconditions.intersection(before)
-            )
-            matching.evidence += 1
-
-        return matching
-
-    def all_operators(self):
-        result = []
-        for candidates in self.operators.values():
-            result.extend(candidates)
-        return result
-
-    def applicable_operators(self, state):
-        return [op for op in self.all_operators() if op.applicable(state)]
-
-    def print_library(self):
-        print("\n========== DYNAMIC OPERATOR LIBRARY ==========")
-        for index, operator in enumerate(self.all_operators()):
-            print("\nOPERATOR %02d" % index)
-            print(operator.describe())
-
-
-# ------------------------------------------------------------
-# Generic private simulator
-# ------------------------------------------------------------
-
-class DynamicPrivateSimulator:
-    """A simulator generated from learned Operators.
-
-    There are deliberately no checks such as:
-
-        if action == ('collect', 'fruit'):
-            ...
-
-    The simulator only checks operator preconditions and applies symbolic
-    add/delete effects.
-    """
-
-    def __init__(self, operators=None):
-        self.operators = defaultdict(list)
-        self.imagined_steps = 0
-        self.trace = []
-        if operators:
-            self.set_operators(operators)
-
-    def set_operators(self, operators):
-        self.operators = defaultdict(list)
-        for operator in operators:
-            self.operators[operator.action].append(operator)
-
-    def applicable_actions(self, state):
-        actions = []
-        for action, operators in self.operators.items():
-            if any(operator.applicable(state) for operator in operators):
-                actions.append(action)
-        return actions
-
-    def applicable_operators(self, state, action):
-        return [
-            operator for operator in self.operators.get(tuple(action), [])
-            if operator.applicable(state)
-        ]
-
-    def apply(self, state, action):
-        candidates = self.applicable_operators(state, action)
-        if not candidates:
-            event = ("failed_preconditions", tuple(action))
-            self.trace.append((tuple(action), False, event))
-            return frozenset(state), False, event
-
-        # Prefer the best-supported matching theory.
-        operator = max(candidates, key=lambda item: item.evidence)
-        next_state = operator.apply(state)
-        self.imagined_steps += 1
-        event = tuple(sorted(str(x) for x in operator.add_effects))
-        self.trace.append((tuple(action), True, event))
-        return next_state, True, event
-
-    def rollout(self, initial_state, plan, goal=None):
-        state = frozenset(initial_state)
-        local_trace = []
-
-        for action in plan:
-            state, valid, events = self.apply(state, action)
-            local_trace.append((tuple(action), valid, events))
-            if not valid:
-                return state, False, local_trace
-
-        reached = goal is None or frozenset(goal).issubset(state)
-        return state, reached, local_trace
-
-    def print_rollout(self, trace):
-        print("\n========== PRIVATE ROLLOUT ==========")
-        for action, valid, events in trace:
-            print("%-30s valid=%s effects=%s" %
-                  (str(action), valid, events))
-
-
-# ------------------------------------------------------------
-# Small SimA test environment
-# ------------------------------------------------------------
-
-class SimA_FarmingEnvironment:
-    """Ground truth used only to generate public before/after observations."""
-
-    def __init__(self):
-        self.searched = False
-        self.fruit_stock = 3
-        self.water_stock = 8
-        self.inventory = Counter()
-        self.seed_stock = 0
-        self.plot = "bare_soil"
-        self.growth = 0
-        self.hunger = 3
-        self.thirst = 0
-
-    def observe(self):
-        visible = []
-        if self.searched:
-            visible = ["soil"]
-            if self.fruit_stock > 0:
-                visible.append("fruit")
-            if self.water_stock > 0:
-                visible.append("water")
-
-        return {
-            "needs": tuple(sorted(("hungry",) if self.hunger >= 3 else ("stable",))),
-            "visible": tuple(sorted(visible)),
-            "plot": self.plot,
-            "inventory_hint": tuple(sorted(
-                list(item for item, count in self.inventory.items() if count > 0)
-                + (["seed"] if self.seed_stock > 0 else [])
-            )),
-        }
-
-    def step(self, action):
-        verb = action[0]
-        obj = action[1] if len(action) > 1 else None
-        target = action[2] if len(action) > 2 else None
-
-        if verb == "search":
-            self.searched = True
-        elif verb == "collect" and obj == "fruit" and self.fruit_stock > 0:
-            self.fruit_stock -= 1
-            self.inventory["fruit"] += 1
-        elif verb == "collect" and obj == "water" and self.water_stock > 0:
-            self.water_stock -= 1
-            self.inventory["water"] += 1
-        elif verb == "consume" and obj == "fruit" and self.inventory["fruit"] > 0:
-            self.inventory["fruit"] -= 1
-            self.seed_stock += 1
-            self.hunger = max(0, self.hunger - 4)
-        elif verb == "consume" and obj == "water" and self.inventory["water"] > 0:
-            self.inventory["water"] -= 1
-            self.thirst = max(0, self.thirst - 4)
-        elif verb == "use" and obj == "seed" and target == "soil" and self.seed_stock > 0:
-            self.seed_stock -= 1
-            self.plot = "seeded_soil" if self.plot == "bare_soil" else self.plot
-        elif verb == "use" and obj == "water" and target == "soil" and self.inventory["water"] > 0:
-            self.inventory["water"] -= 1
-            if self.plot == "bare_soil":
-                self.plot = "wet_soil"
-            elif self.plot == "seeded_soil":
-                self.plot = "wet_seeded_soil"
-        elif verb == "wait":
-            if self.plot == "wet_seeded_soil":
-                self.plot = "sprout"
-            elif self.plot == "sprout":
-                self.plot = "fruiting"
-                self.fruit_stock += 2
-
-        self.hunger = min(6, self.hunger + 1)
-        self.thirst = min(6, self.thirst + 1)
-        return self.observe()
-
+    def trace(s, state, actions, topn=8):
+        """Probabilistic forward trace: branches kept, never collapsed to one path."""
+        beam = {state: 1.0}; hops = []
+        for a in actions:
+            nb = defaultdict(float)
+            for st, p in beam.items():
+                c = [e for e in s.ent.get(a, []) if e.src != 'timer' and e.pre <= st and not (e.nopre & st)]
+                if not c: nb[st] += p; continue
+                if a == ('wait',): nb[st] += p; continue
+                pf = min(0.95, max(e.fail for e in c)); tw = sum(max(e.ev, 1) for e in c)
+                for e in c:
+                    nb[(st - e.dele) | e.add] += p * (1 - pf) * max(e.ev, 1) / tw
+                nb[st] += p * pf
+            beam = dict(sorted(nb.items(), key=lambda x: -x[1])[:topn]); tot = sum(beam.values())
+            beam = {k: v / tot for k, v in beam.items()}; hops.append((a, dict(beam)))
+        return hops
 
 # ------------------------------------------------------------
-# Demonstration
+# Session: world + brain + ledger + terminal UI
 # ------------------------------------------------------------
+def abskey(st): return frozenset(f for f in st if f[0] not in ('phase', 'need', 'sky', 'price'))
+def cell(st): return frozenset(f for f in st if f[0] in ('at', 'has', 'soil', 'crop', 'fire'))
 
-def learn_from_real_transitions():
-    env = SimA_FarmingEnvironment()
-    learner = BeforeAfterOperatorLearner()
+class App:
+    def __init__(s, seed=None):
+        s.w = SimA(seed); s.b = Brain(); s.rng = random.Random(seed); s.T = 0; s.ep = 1
+        s.vis = Counter(); s.stat = Counter(); s.astat = Counter(); s.gen = []
+        s.archive = {}; s.path = []; s.replay = []; s.chunk = 0
+        s.archive[cell(s.w.obs())] = {'path': [], 'n': 0}
 
-    # Exploration creates the training transitions. These actions are sent
-    # to SimA only for learning; the final imagined plan is not sent to SimA.
-    exploration = [
-        ("wait",),
-        ("search",),
-        ("collect", "water"),
-        ("collect", "fruit"),
-        ("consume", "fruit"),
-        ("use", "seed", "soil"),
-        ("use", "water", "soil"),
-        ("wait",),
-        ("wait",),
-    ]
+    def new_episode(s):
+        s.w.reset(); s.ep += 1; s.b.cur_ep += 1; s.path = []
 
-    for action in exploration:
-        before = env.observe()
-        after = env.step(action)
-        learner.learn_transition(before, action, after)
+    def act(s, a, mode):
+        b = s.w.obs(); e = s.b.predict(b, a); t0 = s.w.t; af = s.w.step(a); dt = max(1, s.w.t - t0)
+        ad, de = s.b.eff(b, a, af)
+        pa, pd = (e.add, e.dele) if e else (FZ, FZ)
+        ok = pa == ad and pd == de; chg = bool(ad or de); src = e.src if e else 'none'
+        t = len(s.b.tr) + 1
+        if a != ('wait',):
+            s.stat[(src, ok, chg)] += 1; s.astat[(a, ok)] += 1
+            if src in ('schema', 'abduced'): s.gen.append((t, a, e.tag, ok, src))
+        s.vis[(abskey(b), a)] += 1
+        s.b.add(b, a, af, s.T, s.T + dt); s.T += dt
+        if af != b: s.path.append(a)
+        c = cell(af)
+        if c not in s.archive: s.archive[c] = {'path': list(s.path), 'n': 0}
+        clk = ((af - b) - ad) | ((b - af) - de)
+        res = "--" if (not chg and ok) else ("ok" if ok else "MISS")
+        if src == 'none' and chg: res = "NEW"
+        d = " ".join(["+" + fs(f) for f in sorted(ad)] + ["-" + fs(f) for f in sorted(de)])
+        line = "%4d %-6s %-15s %-7s %-4s %s" % (t, mode, L(a), src, res, d)
+        if clk: line += "  ~" + " ".join(fs(f) for f in sorted(clk))
+        return line
 
-    # Contrastive repeat: the same action is observed in a fresh context
-    # without water already being in inventory. The learner's precondition
-    # intersection should remove that accidental context dependency.
-    contrast_env = SimA_FarmingEnvironment()
-    contrast_env.step(("search",))
-    before = contrast_env.observe()
-    after = contrast_env.step(("collect", "fruit"))
-    learner.learn_transition(before, ("collect", "fruit"), after)
-    before = contrast_env.observe()
-    after = contrast_env.step(("consume", "fruit"))
-    learner.learn_transition(before, ("consume", "fruit"), after)
-    before = contrast_env.observe()
-    after = contrast_env.step(("use", "seed", "soil"))
-    learner.learn_transition(before, ("use", "seed", "soil"), after)
-    before = contrast_env.observe()
-    after = contrast_env.step(("collect", "water"))
-    learner.learn_transition(before, ("collect", "water"), after)
+    def explore(s, goal=None):
+        st = s.w.obs(); b = s.b; best, ba = -9, None
+        toks = {x for f in st for x in f[1:]}; gt = fs(goal) if goal else ''
+        g = b.graph(); gid = 'f:' + fs(goal) if goal else None
+        rel = g.relevance(gid) if gid and gid in g.kind else {}
+        nulls = 0
+        for m in range(max(0, len(b.tr) - 6), len(b.tr)):
+            if b.tr[m][6] == b.cur_ep and not b.nzs(m) and b.tr[m][1] != ('wait',): nulls += 1
+        silent = {a for a in ACTIONS if not any(o.a == a for o in b.ops) and a != ('wait',)}
+        for a in ACTIONS:
+            e = b.predict(st, a); n = b.nsamp[a]
+            sc = s.rng.random() * 0.6 + (2.0 if n == 0 else 1.0 if n < 3 else 0)
+            sc -= 0.4 * s.vis[(abskey(st), a)]
+            if len(a) == 2 and any(a[1] in t for t in toks): sc += 0.7        # object-affordance prior
+            if e: sc += 1.5 * len([f for f in e.add if f not in b.seen]) + 0.6
+            if a == ('wait',): sc += 2.5 if n < 3 + len(b.tr) // 40 else -0.7
+            if nulls >= 4 and a in silent: sc += 2.0       # abductive curiosity: unexplained failures -> try silent actions
+            if gt and len(a) == 2 and a[1] in gt: sc += 1.2
+            sc += 1.8 * rel.get('a:' + L(a), 0)
+            if sc > best: best, ba = sc, a
+        return ba
 
-    return env, learner
+    def xstep(s, goal=None):
+        """go-explore style: revisit the frontier of known situations, then explore from there."""
+        if s.replay: return s.act(s.replay.pop(0), 'REPLAY')
+        if s.chunk > 0:
+            s.chunk -= 1; return s.act(s.explore(goal), 'EXPLR')
+        cells = list(s.archive.items())
+        wts = [1.0 / (1 + v['n']) * (1 + 0.15 * len(k)) for k, v in cells]
+        k, v = s.rng.choices(cells, wts)[0]; v['n'] += 1
+        if v['path'] or s.w.t > 0:
+            s.new_episode(); s.replay = list(v['path'])
+        s.chunk = 5 + s.rng.randint(0, 6)
+        return s.xstep(goal)
 
+    def guard(s, a, st):
+        e = s.b.predict(st, a)
+        if e and e.src == 'abduced' and e.tag == 'energy':
+            hs = [h for h in s.b.hyps if h['kind'] == 'resource']
+            if not hs: return None
+            h = hs[0]; q = h['q']
+            if q and q not in st:
+                p = s.b.plan(q, st); return p[0].a if p else None
+            return h['b']
+        return None
 
-def demo_v5_1():
-    print("=" * 68)
-    print("IAPFE v5.1 - DYNAMIC BEFORE/AFTER OPERATOR LEARNING")
-    print("=" * 68)
+    def resolve(s, txt):
+        txt = txt.replace(" ", "")
+        cands = set(s.b.seen) | set(GOALS)
+        for f in cands:
+            if fs(f) == txt: return f
+        m = [f for f in cands if txt in fs(f)]
+        return sorted(m, key=lambda f: (f[0] not in ('has', 'crop', 'fire'), len(fs(f))))[0] if m else None
 
-    env, learner = learn_from_real_transitions()
-    learner.print_library()
+    def go(s, goal, maxn=80, quiet=False):
+        for i in range(maxn):
+            st = s.w.obs()
+            if goal in st:
+                pr("*** GOAL %s reached (world t=%d, brain steps %d)" % (fs(goal), s.w.t, len(s.b.tr))); return True
+            p = s.b.plan(goal, st) if goal in s.b.adders else None
+            if p:
+                a = p[0].a; g = s.guard(a, st); mode = 'PLAN'
+                if g: a, mode = g, 'GUARD'
+                line = s.act(a, mode)
+            else: line = s.xstep(goal)
+            if not quiet: pr(line)
+        pr("--- goal %s not reached in %d steps" % (fs(goal), maxn)); return False
 
-    encoder = learner.encoder
-    # Start a separate fresh episode for the imagination test. The learner
-    # keeps the operators learned above, while this state has not yet had the
-    # imagined plan executed in SimA.
-    planning_env = SimA_FarmingEnvironment()
-    planning_env.step(("search",))
-    current_public_state = encoder.encode(planning_env.observe())
-    simulator = DynamicPrivateSimulator(learner.all_operators())
+    # ---------- views ----------
+    def obs_text(s):
+        st = s.w.obs(); inv = {}
+        for f in st:
+            if f[0] in ('has', 'has2', 'has4', 'has8'):
+                inv[f[2]] = max(inv.get(f[2], 0), {'has': 1, 'has2': 2, 'has4': 4, 'has8': 8}[f[0]])
+        o = ["inv: " + (" ".join("%s>=%d" % kv for kv in sorted(inv.items())) or "-")]
+        o.append("world: " + " ".join(fs(f) for f in sorted(st) if f[0] in ('at', 'soil', 'crop', 'fire', 'sky', 'price', 'phase', 'need')))
+        return "\n".join(wr(x, " ") for x in o)
 
-    # The plan is evaluated only in SimB's dynamic private simulator.
-    # It is not executed against env.
-    imagined_plan = [
-        ("collect", "fruit"),
-        ("consume", "fruit"),
-        ("use", "seed", "soil"),
-        ("collect", "water"),
-        ("use", "water", "soil"),
-        ("wait",),
-        ("wait",),
-    ]
+    def acc(s):
+        tot = sum(s.stat.values()); good = sum(v for (a, ok, c), v in s.stat.items() if ok)
+        ch = sum(v for (a, ok, c), v in s.stat.items() if c); chg = sum(v for (a, ok, c), v in s.stat.items() if ok and c)
+        return (("%d%%" % (100 * good / tot)) if tot else "-"), (("%d%%" % (100 * chg / ch)) if ch else "-")
 
-    goal = {Predicate("plot", ("soil", "fruiting"))}
-    final_state, reached, trace = simulator.rollout(
-        current_public_state,
-        imagined_plan,
-        goal=goal,
-    )
-    simulator.print_rollout(trace)
+    def dash(s):
+        a1, a2 = s.acc(); b = s.b
+        rule("=")
+        pr("IAPFE-W v8  world t=%d  episode %d  brain steps %d" % (s.w.t, s.ep, len(b.tr)))
+        pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d" %
+           (len(b.ops), len(b.schemas), len(b.timers), len(b.hyps), len(s.archive)))
+        pr("accuracy: all %s | on-change %s | facts seen %d" % (a1, a2, len(b.seen)))
+        pr(s.obs_text()); rule("=")
 
-    print("\n========== V5.1 RESULT ==========")
-    print("Private simulation reached goal:", reached)
-    print("Imagined steps                :", simulator.imagined_steps)
-    print("SimA reached goal during test :", planning_env.plot == "fruiting")
-    print("Final imagined state:")
-    for fact in sorted(map(str, final_state)):
-        print("  ", fact)
+    def show_ops(s, flt=""):
+        rule()
+        for i, o in enumerate(s.b.ops):
+            if flt and flt not in L(o.a): continue
+            pr("[%02d] %-15s ev=%d con=%d conf=%.2f" % (i, L(o.a), o.ev, o.con, o.conf))
+            pr(wr("IF  " + fset(o.core)))
+            if o.nopre: pr(wr("NOT " + fset(o.nopre)))
+            if o.add: pr(wr("+   " + fset(o.add)))
+            if o.dele: pr(wr("-   " + fset(o.dele)))
+        rule()
 
-    return env, learner, simulator, final_state, reached
+    def show_schemas(s):
+        rule(); pr("LIFTED SCHEMAS (generalization across objects)")
+        for sc in s.b.schemas:
+            pr("%s ev=%d conf=%.2f members: %s" % (sc.name(), sc.ev, sc.conf, ", ".join(sorted(sc.members))))
+            pr(wr("IF " + fset(sc.pre) + "  +" + fset(sc.add) + "  -" + fset(sc.dele)))
+        if not s.b.schemas: pr("  none yet")
+        pr("predictions made through schemas / abduced latents (t,action,via,correct):")
+        for t, a, tag, ok, src in s.gen[-10:]: pr("  t=%d %-14s %-8s %-7s %s" % (t, L(a), src, tag, "YES" if ok else "no"))
+        g = [x for x in s.gen if x[3]]
+        pr("hit-rate %d/%d" % (len(g), len(s.gen)))
+        rule()
 
+    def show_clock(s):
+        rule(); pr("CLOCK: world changes that need no action (seen under wait)")
+        for (f, d), ts in sorted(s.b.clock.items(), key=lambda x: str(x[0])):
+            iv = [b - a for a, b in zip(ts, ts[1:])]
+            pr(wr("%s%s n=%d gap=%s" % (d, fs(f), len(ts), ("%.1f" % (sum(iv) / len(iv))) if iv else "-")))
+        pr("TIMERS (abduced delays): trigger -> [gate] -> effect")
+        for t in s.b.timers:
+            pr(wr("%s %s=> %s after %.1f+-%.1f (n=%d cv=%.2f)" % (fs(t['c']), ("gated by " + fs(t['g']) + " ") if t['g'] else "",
+                                                               fset(t['add']), t['mean'], t['sd'], t['n'], t['cv'])))
+        if not s.b.timers: pr("  none yet")
+        rule()
+
+    def show_hyp(s):
+        rule(); pr("ABDUCED HIDDEN CAUSES (inference to best explanation)")
+        for i, h in enumerate(s.b.hyps):
+            if h['kind'] == 'resource':
+                pr(wr("H%d RESOURCE: a hidden budget is spent by %d action kinds, fails at %d uses, restored by %s%s" %
+                      (i, len(h['S']), h['theta'], L(h['b']), (" at " + fs(h['q'])) if h['q'] else "")))
+                pr(wr("spent by: " + ", ".join(sorted(L(a) for a in h['S'])), "    "))
+            else:
+                pr(wr("H%d WEAR: %s removes %s after %d uses" % (i, L(h['a']), fs(h['f']), h['theta'])))
+            pr("    separation=%.2f  support +%d/-%d  score=%.2f" % (h['ba'], h['nP'], h['nN'], h['score']))
+            if h['kind'] == 'resource':
+                pr("    energy-like counter now: %d / %d" % (s.b.res_now(h), h['theta']))
+        if not s.b.hyps: pr("  none yet (needs repeated unexplained failures)")
+        pr("growth/weather timers:  %d (see `clock`)" % len(s.b.timers)); rule()
+
+    def show_nmd(s):
+        rule(); pr("HYPOTHESIS SPACE (NMD-style: entropy of competing explanations)")
+        for kind, lst in s.b.alts.items():
+            sc = [max(x[0], 1e-6) for x in lst]; tot = sum(sc); pp = [x / tot for x in sc]
+            ent = -sum(p * math.log(p) for p in pp) / math.log(len(pp)) if len(pp) > 1 else 0.0
+            lab = "low" if ent < 0.4 else "medium" if ent < 0.7 else "high"
+            pr("%s: entropy %.2f (%s)" % (kind, ent, lab))
+            for p, (x, d) in zip(pp, lst): pr(wr("p=%.2f  %s" % (p, d), "   "))
+        if not s.b.alts: pr("  no competing hypotheses yet")
+        rule()
+
+    def show_cis(s):
+        rule(); pr("CONTRADICTIONS (same visible context, different outcome)")
+        any_ = False
+        for i, o in enumerate(s.b.ops):
+            if o.con > 0:
+                any_ = True
+                expl = [h for h in s.b.hyps if (h['kind'] == 'resource' and o.a in h['S']) or (h['kind'] == 'wear' and h['a'] == o.a)]
+                hint = ("explained by H%d" % s.b.hyps.index(expl[0])) if expl else "UNEXPLAINED -> hidden variable suspected"
+                pr(wr("[%02d] %s  strength=%.2f  %s" % (i, L(o.a), o.con / (o.ev + o.con + 0.0), hint)))
+        if not any_: pr("  none")
+        rule()
+
+    def show_graph(s):
+        g = s.b.graph(); rule(); cnt = Counter(g.kind.values())
+        pr("KNOWLEDGE GRAPH  nodes=%d edges=%d" % (len(g.kind), sum(len(v) for v in g.out.values())))
+        pr(wr(" ".join("%s=%d" % kv for kv in sorted(cnt.items()))))
+        deg = Counter()
+        for u, lst in g.out.items():
+            for v, k, w in lst: deg[u] += 1; deg[v] += 1
+        pr("hubs:")
+        for n, d in deg.most_common(8): pr("  %-34s deg=%d" % (n[:34], d))
+        pr("strongest causal edges (rule -> effect):")
+        top = sorted(((w, u, v) for u, lst in g.out.items() if g.kind.get(u) == 'rule' for v, k, w in lst if k == 'add'), reverse=True)[:6]
+        for w, u, v in top: pr("  %.2f %s -> %s" % (w, u, v[2:]))
+        rule()
+
+    def show_acc(s):
+        rule(); pr("PREDICTION LEDGER  src: ok/total  (changed-only)")
+        for src in ('ground', 'schema', 'abduced', 'none'):
+            t = sum(v for (a, ok, c), v in s.stat.items() if a == src); gd = sum(v for (a, ok, c), v in s.stat.items() if a == src and ok)
+            tc = sum(v for (a, ok, c), v in s.stat.items() if a == src and c); gc = sum(v for (a, ok, c), v in s.stat.items() if a == src and c and ok)
+            pr("  %-8s %d/%d  (%d/%d)" % (src, gd, t, gc, tc))
+        pr("worst actions:")
+        for v, a in sorted(((v, a) for (a, ok), v in s.astat.items() if not ok), reverse=True)[:6]: pr("  %-16s %d" % (L(a), v))
+        rule()
+
+    def show_disc(s):
+        rule(); pr("DISCOVERY TIMELINE")
+        for f, t in sorted(s.b.seen.items(), key=lambda x: (x[1], str(x[0]))):
+            if f[0] in ('has', 'crop', 'fire', 'soil', 'at'): pr("  t=%-5d %s" % (t, fs(f)))
+        rule()
+
+    def show_plan(s, goal, tracing=False):
+        st = s.w.obs(); rule(); pr("DREAM: plan for %s" % fs(goal))
+        if goal in st: pr("  already true"); rule(); return
+        p = s.b.plan(goal, st) if goal in s.b.adders else None
+        if not p: pr("  no plan from the graph (goal never produced yet -> explore)"); rule(); return
+        cur = st; cf = 1.0
+        for i, e in enumerate(p):
+            cur = (cur - e.dele) | e.add; cf *= e.conf
+            tag = " [%s %s]" % (e.src, e.tag) if e.src in ('schema', 'timer') else ""
+            pr(wr("%d. %s c=%.2f%s" % (i + 1, L(e.a), e.conf, tag), " "))
+        pr("imagined goal: %s | fidelity ~ %.0f%%" % (goal in cur, cf * 100))
+        if tracing:
+            pr("probabilistic forward trace (branches kept):")
+            hops = s.b.trace(st, [e.a for e in p])
+            for i, (a, beam) in enumerate(hops):
+                top = sorted(beam.items(), key=lambda x: -x[1])[:3]
+                br = " BRANCH" if len(top) > 1 and top[0][1] - top[1][1] < 0.15 else ""
+                pr(wr("hop %d %s  P(goal)=%.2f outcomes=%d%s" % (i + 1, L(a), sum(v for k, v in beam.items() if goal in k), len(beam), br), " "))
+        rule()
+
+    def why(s, f):
+        b = s.b; tr = b.tr; k = None
+        for m in range(len(tr) - 1, -1, -1):
+            if f in tr[m][2] - tr[m][0]: k = m; break
+        rule(); pr("WHY %s ?  (abductive explanation)" % fs(f))
+        pr("  currently present: %s" % (f in s.w.obs()))
+        if k is None: pr("  never observed to appear (initial state or unseen)"); rule(); return
+        bb, aa, af, i, Tb, Ta, ep = tr[k]; out = []
+        c1 = [e for e in b.ent.get(aa, []) if f in e.add and e.pre <= bb and e.src == 'ground']
+        if c1: out.append((0.5 + 0.5 * c1[0].conf, "action %s (rule conf %.2f) at step %d" % (L(aa), c1[0].conf, i)))
+        for t in b.timers:
+            if f in t['add']:
+                out.append((0.4 + 0.5 * (1 - t['cv']), "timer: %s%s then ~%.1f ticks" % (fs(t['c']), (" gated by " + fs(t['g'])) if t['g'] else "", t['mean'])))
+        if (f, '+') in b.exo and (aa, (f, '+')) not in b.own: out.append((0.25, "exogenous clock event (not caused by %s)" % L(aa)))
+        if not out: out.append((0.1, "unexplained -> candidate for a new hidden cause"))
+        tot = sum(x[0] for x in out)
+        for sc, d in sorted(out, reverse=True): pr(wr("p=%.2f %s" % (sc / tot, d)))
+        rule()
+
+    def save(s):
+        try:
+            json.dump({'ep': s.b.cur_ep, 'T': s.T, 'tr': [[sorted(map(list, b)), list(a), sorted(map(list, af)), i, Tb, Ta, ep]
+                                                         for b, a, af, i, Tb, Ta, ep in s.b.tr]}, open(SAVE, "w"))
+            return True
+        except Exception: return False
+
+    def load(s):
+        try:
+            d = json.load(open(SAVE)); s.b.tr = [(frozenset(map(tuple, b)), tuple(a), frozenset(map(tuple, af)), i, Tb, Ta, ep)
+                                                 for b, a, af, i, Tb, Ta, ep in d['tr']]
+            s.b.cur_ep = d['ep'] + 1; s.T = d['T']; s.b.rebuild(True); s.b.abduce(); s.b.index(); s.new_episode()
+            return len(s.b.tr)
+        except Exception: return 0
+
+HELP = """commands
+ <enter>      one curious step        x N      N exploration steps
+ go GOAL [N]  autopilot: plan, guard, explore    e.g. go bread 300
+ plan GOAL    dream (graph plan only)   trace GOAL  branching forecast
+ do VERB OBJ  manual action (do go market)   why FACT  abductive why
+ dash ops [f] sch clock hyp nmd cis graph acc disc   views
+ world (hidden state)  ep (new episode)  wipe save load demo quit
+goals: wheat bread ripe sprout wet wood fire coin hoe bucket axe seed"""
+
+def demo(app, n=900):
+    pr("DEMO: explore %d steps (go-explore + abductive curiosity), then goals" % n)
+    for _ in range(n):
+        line = app.xstep()
+        if "NEW" in line and len(app.b.tr) % 3 == 0: pr(line)
+    app.dash(); app.show_hyp(); app.show_clock(); app.show_cis()
+    for g in ('wheat', 'bread'):
+        f = app.resolve(g)
+        if not f: continue
+        app.new_episode(); pr("\n>>> EPISODE %d GOAL %s" % (app.ep, fs(f)))
+        app.show_plan(f, tracing=True); app.go(f, 250, quiet=True)
+    app.show_schemas(); app.show_nmd(); app.show_graph(); app.show_acc(); app.dash()
+
+def main():
+    app = App(seed=None)
+    if "demo" in sys.argv: demo(app); return
+    n = app.load()
+    pr("IAPFE-W v8 - graph world model with abduction" + ("  (loaded %d steps)" % n if n else ""))
+    pr(HELP); app.dash()
+    while True:
+        try: raw = input("iapfe> ").strip()
+        except (EOFError, KeyboardInterrupt): break
+        p = raw.split(); c = p[0] if p else "s"
+        try:
+            if c in ("q", "quit"): break
+            elif c == "s": pr(app.xstep())
+            elif c == "x":
+                for _ in range(int(p[1]) if len(p) > 1 else 10):
+                    line = app.xstep()
+                    if any(k in line for k in ("NEW", "MISS", "abduced")) or len(app.b.tr) % 20 == 0: pr(line)
+            elif c == "go":
+                f = app.resolve(p[1]); app.go(f, int(p[2]) if len(p) > 2 else 80) if f else pr("unknown goal")
+            elif c == "plan": f = app.resolve(p[1]); app.show_plan(f) if f else pr("unknown goal")
+            elif c == "trace": f = app.resolve(p[1]); app.show_plan(f, True) if f else pr("unknown goal")
+            elif c == "why": f = app.resolve(p[1]); app.why(f) if f else pr("unknown fact")
+            elif c == "do": pr(app.act(tuple(p[1:]), 'MAN'))
+            elif c == "dash": app.dash()
+            elif c == "ops": app.show_ops(p[1] if len(p) > 1 else "")
+            elif c in ("sch", "gen"): app.show_schemas()
+            elif c == "clock": app.show_clock()
+            elif c == "hyp": app.show_hyp()
+            elif c == "nmd": app.show_nmd()
+            elif c == "cis": app.show_cis()
+            elif c == "graph": app.show_graph()
+            elif c == "acc": app.show_acc()
+            elif c == "disc": app.show_disc()
+            elif c == "world": pr(app.w.god())
+            elif c == "ep": app.new_episode(); pr("new episode, brain kept")
+            elif c == "wipe": app.b = Brain(); app.stat.clear(); app.astat.clear(); app.gen = []; app.archive = {}; pr("brain wiped")
+            elif c == "save": pr("saved" if app.save() else "save failed")
+            elif c == "load": pr("loaded %d steps" % app.load())
+            elif c == "demo": demo(app)
+            else: pr(HELP)
+        except Exception as ex:
+            pr("error: %r" % (ex,))
+        if c in ("s", "x", "go", "do"): app.dash(); app.save()
+    app.save()
 
 if __name__ == "__main__":
-    demo_v5_1()
+    main()

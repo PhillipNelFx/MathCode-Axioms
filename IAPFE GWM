@@ -162,6 +162,89 @@ class Sch:
     conf = property(lambda s: s.ev / (s.ev + 2.0))
     name = lambda s: s.verb + "(?x)"
 
+
+class Dreamer:
+    """Bounded symbolic counterfactual search over SimB's learned model.
+
+    Dream branches are temporary.  This class never calls Brain.add(), never
+    changes Brain.tr, and never mutates SimA.  Only the resulting real action
+    is allowed to enter the normal App.act() -> Brain.add() learning path.
+    """
+    def __init__(s, brain, beam=24, depth=7, budget=500):
+        s.brain = brain; s.beam = beam; s.depth = depth; s.budget = budget
+
+    @staticmethod
+    def key(st):
+        return tuple(sorted(st))
+
+    @staticmethod
+    def core(st):
+        # Ignore environmental bookkeeping and quantity thresholds when
+        # validating a dream; compare causal/world facts instead.
+        return frozenset(f for f in st if f[0] in ('at', 'has', 'soil', 'crop', 'fire'))
+
+    def candidates(s, st):
+        """Return all currently applicable learned outcomes, not just best one."""
+        out = []
+        for a in ACTIONS:
+            es = [e for e in s.brain.ent.get(a, [])
+                  if e.pre <= st and not (e.nopre & st)]
+            if a == ('wait',):
+                es = [e for e in es if e.src == 'timer']
+            else:
+                es = [e for e in es if e.src != 'timer']
+            seen = set()
+            for e in sorted(es, key=lambda x: (-x.conf, -x.ev, x.src, x.tag))[:4]:
+                nxt = (st - e.dele) | e.add
+                k = (a, s.key(nxt))
+                if k in seen: continue
+                seen.add(k)
+                out.append((a, e, nxt))
+        return out
+
+    def imagine(s, state, goal=None):
+        """Beam-search combinations of learned operators and return best branch."""
+        root = frozenset(state)
+        known = set(s.brain.seen)
+        beam = [(root, [], 1.0, 0.0, ())]
+        best = None; expanded = 0
+        for depth in range(1, s.depth + 1):
+            nxtbeam = []
+            for st, actions, prob, score, prov in beam:
+                for a, e, nxt in s.candidates(st):
+                    expanded += 1
+                    if expanded > s.budget: break
+                    if actions[-2:] == [a, a]: continue
+                    gain = len((nxt - st) - known)
+                    novelty = len((nxt - root) - root)
+                    goal_gain = 4.0 if goal and goal in nxt and goal not in st else 0.0
+                    confidence = max(0.02, min(0.99, e.conf)) * (1.0 - min(0.8, e.fail))
+                    nprob = prob * confidence
+                    nscore = score + 1.4 * gain + 0.35 * novelty + goal_gain + 0.15 * confidence
+                    nprov = prov + ((a, e.src, e.tag, round(confidence, 3)),)
+                    item = (nxt, actions + [a], nprob, nscore, nprov)
+                    nxtbeam.append(item)
+                    if best is None or (goal and goal in nxt and goal not in best[0]) or item[3] > best[3]:
+                        best = item
+                if expanded > s.budget: break
+            if not nxtbeam or expanded > s.budget: break
+            # Canonical-state dominance prevents combinatorial explosion: keep
+            # only the highest-scoring route to each abstract state.
+            dom = {}
+            for item in nxtbeam:
+                k = s.key(item[0])
+                if k not in dom or item[3] > dom[k][3]: dom[k] = item
+            beam = sorted(dom.values(), key=lambda x: (-x[3], -x[2], len(x[1])))[:s.beam]
+            if goal and any(goal in item[0] for item in beam): break
+        if not best or not best[1]: return None
+        return {'state': best[0], 'actions': best[1], 'prob': best[2],
+                'score': best[3], 'provenance': best[4], 'expanded': expanded,
+                'action': best[1][0]}
+
+    def recommend(s, state, goal=None):
+        return s.imagine(state, goal)
+
+
 def lift(fs_, c): return frozenset(tuple('?x' if (i > 0 and x == c) else x for i, x in enumerate(f)) for f in fs_)
 def ground(fs_, c): return frozenset(tuple(c if x == '?x' else x for x in f) for f in fs_)
 
@@ -529,6 +612,8 @@ class App:
     def __init__(s, seed=None):
         s.w = SimA(seed); s.b = Brain(); s.rng = random.Random(seed); s.T = 0; s.ep = 1
         s.vis = Counter(); s.stat = Counter(); s.astat = Counter(); s.gen = []
+        s.dreamer = Dreamer(s.b); s.dream_stat = Counter(); s.dream_log = []
+        s.pending_dream = None
         s.archive = {}; s.path = []; s.replay = []; s.chunk = 0
         s.archive[cell(s.w.obs())] = {'path': [], 'n': 0}
 
@@ -536,10 +621,22 @@ class App:
         s.w.reset(); s.ep += 1; s.b.cur_ep += 1; s.path = []
 
     def act(s, a, mode):
+        pending = s.pending_dream if s.pending_dream and s.pending_dream.get('action') == a else None
+        s.pending_dream = None
         b = s.w.obs(); e = s.b.predict(b, a); t0 = s.w.t; af = s.w.step(a); dt = max(1, s.w.t - t0)
         ad, de = s.b.eff(b, a, af)
         pa, pd = (e.add, e.dele) if e else (FZ, FZ)
         ok = pa == ad and pd == de; chg = bool(ad or de); src = e.src if e else 'none'
+        dream_ok = None
+        if pending:
+            dream_ok = Dreamer.core(af) == Dreamer.core(pending['state'])
+            s.dream_stat[('validated', dream_ok)] += 1
+            s.dream_log.append({'t': len(s.b.tr) + 1, 'action': a,
+                                'ok': dream_ok, 'prob': pending['prob'],
+                                'score': pending['score'],
+                                'actions': pending['actions'],
+                                'provenance': pending['provenance']})
+            del s.dream_log[:-32]
         t = len(s.b.tr) + 1
         if a != ('wait',):
             s.stat[(src, ok, chg)] += 1; s.astat[(a, ok)] += 1
@@ -558,10 +655,15 @@ class App:
         d = " ".join([C_GREEN+"+"+fs(f)+C_RESET for f in sorted(ad)] + [C_RED+"-"+fs(f)+C_RESET for f in sorted(de)])
         line = "%4d %-6s %-15s %-7s %-4s %s" % (t, mode, L(a), src, res, d)
         if clk: line += "  ~" + C_MAGENTA + " ".join(fs(f) for f in sorted(clk)) + C_RESET
+        if dream_ok is not None:
+            dc = C_GREEN if dream_ok else C_RED
+            line += "  dream=" + dc + ("PASS" if dream_ok else "MISS") + C_RESET
         return line
 
     def explore(s, goal=None):
         st = s.w.obs(); b = s.b; best, ba = -9, None
+        dream = s.dreamer.recommend(st, goal)
+        s.pending_dream = None
         toks = {x for f in st for x in f[1:]}; gt = fs(goal) if goal else ''
         g = b.graph(); gid = 'f:' + fs(goal) if goal else None
         rel = g.relevance(gid) if gid and gid in g.kind else {}
@@ -579,13 +681,24 @@ class App:
             if nulls >= 4 and a in silent: sc += 2.0
             if gt and len(a) == 2 and a[1] in gt: sc += 1.2
             sc += 1.8 * rel.get('a:' + L(a), 0)
+            if dream and a == dream['action']:
+                # Dreams guide exploration, but never replace the established
+                # curiosity score.  The selected real action is still checked
+                # by App.act() against the dreamed first transition.
+                sc += 2.2 + min(1.5, 0.25 * dream['score'])
             if sc > best: best, ba = sc, a
+        if dream and ba == dream['action']:
+            s.pending_dream = dream
         return ba
 
     def xstep(s, goal=None):
-        if s.replay: return s.act(s.replay.pop(0), 'REPLAY')
+        if s.replay:
+            s.pending_dream = None
+            return s.act(s.replay.pop(0), 'REPLAY')
         if s.chunk > 0:
-            s.chunk -= 1; return s.act(s.explore(goal), 'EXPLR')
+            s.chunk -= 1
+            a = s.explore(goal)
+            return s.act(a, 'DREAM' if s.pending_dream else 'EXPLR')
         cells = list(s.archive.items())
         wts = [1.0 / (1 + v['n']) * (1 + 0.15 * len(k)) for k, v in cells]
         k, v = s.rng.choices(cells, wts)[0]; v['n'] += 1
@@ -647,6 +760,8 @@ class App:
         pr(C_CYAN + C_BOLD + "IAPFE-W v9  world t=%d  episode %d  brain steps %d" % (s.w.t, s.ep, len(b.tr)) + C_RESET)
         pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d" %
            (len(b.ops), len(b.schemas), len(b.timers), len(b.hyps), len(s.archive)))
+        dp = s.dream_stat[('validated', True)]; dm = s.dream_stat[('validated', False)]
+        pr("dream tests %d | validated %d | missed %d" % (dp + dm, dp, dm))
         pr("accuracy: all %s | on-change %s | facts seen %d" % (a1, a2, len(b.seen)))
         pr(s.obs_text()); rule("=")
 
@@ -758,6 +873,24 @@ class App:
                 pr("  %-18s %d" % (L(a), n))
         rule()
 
+    def show_dream(s):
+        """Inspect the last real-world validation of a temporary dream."""
+        rule(); pr(C_CYAN + C_BOLD + "DREAM VALIDATION (temporary SimB branches)" + C_RESET)
+        passed = s.dream_stat[('validated', True)]; missed = s.dream_stat[('validated', False)]
+        pr("validated=%d | missed=%d | total=%d" % (passed, missed, passed + missed))
+        if not s.dream_log:
+            pr("  no dream-guided real action yet")
+        else:
+            for row in s.dream_log[-8:]:
+                status = C_GREEN + "PASS" + C_RESET if row['ok'] else C_RED + "MISS" + C_RESET
+                pr("  t=%d %-14s %s p=%.3f score=%.2f" %
+                   (row['t'], L(row['action']), status, row['prob'], row['score']))
+                pr("    branch: %s" % " -> ".join(L(a) for a in row['actions']))
+                pr("    model:  %s" % ", ".join("%s:%s" % (src, tag or '-')
+                                                for _, src, tag, _ in row['provenance']))
+        pr("dream memory writes: 0 (real Brain.add remains the only learner path)")
+        rule()
+
     def show_schemas(s):
         rule(); pr(C_CYAN + C_BOLD + "LIFTED SCHEMAS (SimB Generalization across objects)" + C_RESET)
         for sc in s.b.schemas:
@@ -815,7 +948,7 @@ HELP = f"""{C_BOLD}IAPFE-W v9 Commands{C_RESET}
  {C_CYAN}trace GOAL{C_RESET}   branching forecast
  {C_CYAN}do VERB OBJ{C_RESET}  manual action (e.g., 'do go to market', 'do buy wood', 'make fire')
  {C_CYAN}why FACT{C_RESET}     abductive why
- {C_CYAN}dash|ops|sch|clock|hyp|nmd|cis|graph|acc|disc{C_RESET} views
+ {C_CYAN}dash|ops|sch|clock|hyp|nmd|cis|graph|acc|disc|dream{C_RESET} views
  {C_CYAN}world{C_RESET} (hidden state)  {C_CYAN}ep{C_RESET} (new episode)  {C_CYAN}wipe save load demo quit
 goals: wheat bread ripe sprout wet wood fire coin hoe bucket axe seed"""
 
@@ -900,9 +1033,13 @@ def main():
             elif c == "graph": app.show_graph()
             elif c == "acc": app.show_acc()
             elif c == "disc": app.show_disc()
+            elif c == "dream": app.show_dream()
             elif c == "world": pr(app.w.god())
             elif c == "ep": app.new_episode(); pr("new episode, brain kept")
-            elif c == "wipe": app.b = Brain(); app.stat.clear(); app.astat.clear(); app.gen = []; app.archive = {}; pr(C_YELLOW+"brain wiped"+C_RESET)
+            elif c == "wipe":
+                app.b = Brain(); app.dreamer = Dreamer(app.b); app.pending_dream = None
+                app.dream_stat.clear(); app.dream_log = []
+                app.stat.clear(); app.astat.clear(); app.gen = []; app.archive = {}; pr(C_YELLOW+"brain wiped"+C_RESET)
             elif c == "save": pr("saved" if app.save() else "save failed")
             elif c == "load": pr("loaded %d steps" % app.load())
             elif c == "demo": demo(app)

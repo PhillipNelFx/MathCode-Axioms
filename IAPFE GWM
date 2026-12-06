@@ -650,6 +650,114 @@ class App:
         pr("accuracy: all %s | on-change %s | facts seen %d" % (a1, a2, len(b.seen)))
         pr(s.obs_text()); rule("=")
 
+    # --------------------------------------------------------
+    # Read-only inspection views
+    # --------------------------------------------------------
+    # These methods intentionally inspect existing learned state only. They do
+    # not append to the ledger, rebuild memory, or modify SIMA/SIMB behavior.
+    def show_hyp(s):
+        """Display abducted latent hypotheses and their candidate alternatives."""
+        rule(); pr(C_CYAN + C_BOLD + "LATENT HYPOTHESES (SimB inspection)" + C_RESET)
+        if not s.b.hyps:
+            pr("  none")
+        else:
+            for i, h in enumerate(s.b.hyps, 1):
+                kind = h.get('kind', '?')
+                score = h.get('score', h.get('ba', 0.0))
+                if kind == 'resource':
+                    scope = ", ".join(sorted(L(a) for a in h.get('S', ()))) or '-'
+                    q = fs(h['q']) if h.get('q') else '-'
+                    pr("  #%d resource score=%.3f restore=%s trigger=%s gate=%s theta=%s" %
+                       (i, score, L(h.get('b', ())), q, scope, h.get('theta', '-')))
+                elif kind == 'wear':
+                    pr("  #%d wear score=%.3f action=%s feature=%s theta=%s" %
+                       (i, score, L(h.get('a', ())), fs(h.get('f', ())), h.get('theta', '-')))
+                else:
+                    pr("  #%d %s score=%.3f %s" % (i, kind, score, h))
+        if s.b.alts:
+            pr("\nCandidate alternatives:")
+            for kind, rows in sorted(s.b.alts.items()):
+                pr("  %s:" % kind)
+                for score, text in rows:
+                    pr("    %.3f  %s" % (score, text))
+        rule()
+
+    def show_nmd(s):
+        """Inspect the negative-model / exception evidence for learned operators."""
+        rule(); pr(C_CYAN + C_BOLD + "NEGATIVE MODEL (operator exceptions)" + C_RESET)
+        rows = [o for o in s.b.ops if o.nopre or o.rem or o.con]
+        if not rows:
+            pr("  none")
+        for o in rows:
+            pr("  %-18s ev=%d conf=%.2f exceptions=%d remaining=%s" %
+               (L(o.a), o.ev, o.conf, o.con, ", ".join(map(str, o.rem)) or '-'))
+            if o.nopre:
+                pr("    inferred absent/preventing facts: %s" % fset(o.nopre))
+            if o.core:
+                pr("    essential preconditions: %s" % fset(o.core))
+        rule()
+
+    def show_cis(s):
+        """Inspect causal/clock evidence inferred from exogenous changes."""
+        rule(); pr(C_CYAN + C_BOLD + "CAUSAL INDEPENDENCE / CLOCK INSPECTION" + C_RESET)
+        if not s.b.clock:
+            pr("  no exogenous timing evidence")
+        else:
+            for k, vals in sorted(s.b.clock.items(), key=lambda item: str(item[0])):
+                pr("  %-24s observations=%d intervals=%s" %
+                   (fs(k[0]) + k[1], len(vals), ", ".join(map(str, vals))))
+        pr("exogenous facts: %s" % (fset({f for f, _ in s.b.exo}) if s.b.exo else '-'))
+        pr("toggle facts:    %s" % fset(s.b.toggles))
+        rule()
+
+    def show_graph(s):
+        """Display a compact read-only summary of the current knowledge graph."""
+        g = s.b.graph()
+        rule(); pr(C_CYAN + C_BOLD + "KNOWLEDGE GRAPH" + C_RESET)
+        counts = Counter(nk for nk in g.kind.values())
+        pr("nodes: %s" % (" | ".join("%s=%d" % x for x in sorted(counts.items())) or '-'))
+        edges = sum(len(v) for v in g.out.values())
+        pr("edges: %d" % edges)
+        for r, kind in sorted(g.kind.items(), key=lambda x: (x[1], x[0])):
+            if kind not in ('rule', 'timer', 'latent'):
+                continue
+            meta = g.meta.get(r, {})
+            out = g.out.get(r, [])
+            target = ", ".join("%s:%s" % (k, v) for v, k, _ in out[:8]) or '-'
+            pr("  %-8s %-7s %s -> %s" % (r, kind, meta, target))
+        rule()
+
+    def show_acc(s):
+        """Display prediction accuracy, split by source and change/no-change."""
+        rule(); pr(C_CYAN + C_BOLD + "PREDICTION ACCURACY" + C_RESET)
+        overall, change = s.acc()
+        pr("overall=%s | on-change=%s" % (overall, change))
+        by = defaultdict(lambda: [0, 0, 0, 0])
+        for (src, ok, chg), n in s.stat.items():
+            row = by[src]; row[0] += n; row[1] += n if ok else 0
+            if chg: row[2] += n; row[3] += n if ok else 0
+        for src, (total, good, changed, changed_good) in sorted(by.items()):
+            all_pct = 100 * good / total if total else 0
+            chg_pct = 100 * changed_good / changed if changed else 0
+            pr("  %-8s all=%d/%d (%3.0f%%) changes=%d/%d (%3.0f%%)" %
+               (src, good, total, all_pct, changed_good, changed, chg_pct))
+        rule()
+
+    def show_disc(s):
+        """Inspect discovery coverage without altering visit counts or memory."""
+        rule(); pr(C_CYAN + C_BOLD + "DISCOVERY COVERAGE" + C_RESET)
+        seen_actions = {a for _, a, *_ in s.b.tr}
+        unseen = [a for a in ACTIONS if a not in seen_actions]
+        pr("actions observed=%d/%d | unseen=%d | archive cells=%d" %
+           (len(seen_actions), len(ACTIONS), len(unseen), len(s.archive)))
+        pr("unseen: %s" % (", ".join(L(a) for a in unseen) or '-'))
+        if s.vis:
+            top = sorted(s.vis.items(), key=lambda item: -item[1])[:10]
+            pr("most visited state/action pairs:")
+            for (_, a), n in top:
+                pr("  %-18s %d" % (L(a), n))
+        rule()
+
     def show_schemas(s):
         rule(); pr(C_CYAN + C_BOLD + "LIFTED SCHEMAS (SimB Generalization across objects)" + C_RESET)
         for sc in s.b.schemas:

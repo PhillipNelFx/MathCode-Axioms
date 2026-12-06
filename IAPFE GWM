@@ -206,11 +206,12 @@ class Dreamer:
         """Beam-search combinations of learned operators and return best branch."""
         root = frozenset(state)
         known = set(s.brain.seen)
-        beam = [(root, [], 1.0, 0.0, ())]
+        # state, actions, probability, score, provenance, first predicted state
+        beam = [(root, [], 1.0, 0.0, (), None)]
         best = None; expanded = 0
         for depth in range(1, s.depth + 1):
             nxtbeam = []
-            for st, actions, prob, score, prov in beam:
+            for st, actions, prob, score, prov, first_state in beam:
                 for a, e, nxt in s.candidates(st):
                     expanded += 1
                     if expanded > s.budget: break
@@ -222,7 +223,8 @@ class Dreamer:
                     nprob = prob * confidence
                     nscore = score + 1.4 * gain + 0.35 * novelty + goal_gain + 0.15 * confidence
                     nprov = prov + ((a, e.src, e.tag, round(confidence, 3)),)
-                    item = (nxt, actions + [a], nprob, nscore, nprov)
+                    branch_first = nxt if not actions else first_state
+                    item = (nxt, actions + [a], nprob, nscore, nprov, branch_first)
                     nxtbeam.append(item)
                     if best is None or (goal and goal in nxt and goal not in best[0]) or item[3] > best[3]:
                         best = item
@@ -237,9 +239,9 @@ class Dreamer:
             beam = sorted(dom.values(), key=lambda x: (-x[3], -x[2], len(x[1])))[:s.beam]
             if goal and any(goal in item[0] for item in beam): break
         if not best or not best[1]: return None
-        return {'state': best[0], 'actions': best[1], 'prob': best[2],
-                'score': best[3], 'provenance': best[4], 'expanded': expanded,
-                'action': best[1][0]}
+        return {'first_state': best[5], 'state': best[0], 'actions': best[1],
+                'prob': best[2], 'score': best[3], 'provenance': best[4],
+                'expanded': expanded, 'action': best[1][0]}
 
     def recommend(s, state, goal=None):
         return s.imagine(state, goal)
@@ -629,12 +631,16 @@ class App:
         ok = pa == ad and pd == de; chg = bool(ad or de); src = e.src if e else 'none'
         dream_ok = None
         if pending:
-            dream_ok = Dreamer.core(af) == Dreamer.core(pending['state'])
-            s.dream_stat[('validated', dream_ok)] += 1
+            # Validate the real result of the selected first action against
+            # the branch's first predicted state, never its terminal state.
+            dream_ok = Dreamer.core(af) == Dreamer.core(pending['first_state'])
+            s.dream_stat[('first_step', dream_ok)] += 1
             s.dream_log.append({'t': len(s.b.tr) + 1, 'action': a,
                                 'ok': dream_ok, 'prob': pending['prob'],
                                 'score': pending['score'],
                                 'actions': pending['actions'],
+                                'first_state': pending['first_state'],
+                                'terminal_state': pending['state'],
                                 'provenance': pending['provenance']})
             del s.dream_log[:-32]
         t = len(s.b.tr) + 1
@@ -760,8 +766,8 @@ class App:
         pr(C_CYAN + C_BOLD + "IAPFE-W v9  world t=%d  episode %d  brain steps %d" % (s.w.t, s.ep, len(b.tr)) + C_RESET)
         pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d" %
            (len(b.ops), len(b.schemas), len(b.timers), len(b.hyps), len(s.archive)))
-        dp = s.dream_stat[('validated', True)]; dm = s.dream_stat[('validated', False)]
-        pr("dream tests %d | validated %d | missed %d" % (dp + dm, dp, dm))
+        dp = s.dream_stat[('first_step', True)]; dm = s.dream_stat[('first_step', False)]
+        pr("dream first-step tests %d | validated %d | missed %d" % (dp + dm, dp, dm))
         pr("accuracy: all %s | on-change %s | facts seen %d" % (a1, a2, len(b.seen)))
         pr(s.obs_text()); rule("=")
 
@@ -874,10 +880,10 @@ class App:
         rule()
 
     def show_dream(s):
-        """Inspect the last real-world validation of a temporary dream."""
+        """Inspect first-step validation of temporary dreams."""
         rule(); pr(C_CYAN + C_BOLD + "DREAM VALIDATION (temporary SimB branches)" + C_RESET)
-        passed = s.dream_stat[('validated', True)]; missed = s.dream_stat[('validated', False)]
-        pr("validated=%d | missed=%d | total=%d" % (passed, missed, passed + missed))
+        passed = s.dream_stat[('first_step', True)]; missed = s.dream_stat[('first_step', False)]
+        pr("first-step validated=%d | missed=%d | total=%d" % (passed, missed, passed + missed))
         if not s.dream_log:
             pr("  no dream-guided real action yet")
         else:
@@ -886,6 +892,8 @@ class App:
                 pr("  t=%d %-14s %s p=%.3f score=%.2f" %
                    (row['t'], L(row['action']), status, row['prob'], row['score']))
                 pr("    branch: %s" % " -> ".join(L(a) for a in row['actions']))
+                pr("    first predicted facts: %d | terminal predicted facts: %d" %
+                   (len(row['first_state']), len(row['terminal_state'])))
                 pr("    model:  %s" % ", ".join("%s:%s" % (src, tag or '-')
                                                 for _, src, tag, _ in row['provenance']))
         pr("dream memory writes: 0 (real Brain.add remains the only learner path)")

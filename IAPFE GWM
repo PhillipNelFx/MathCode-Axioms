@@ -801,5 +801,3 @@ def main():
         if c in ("s","x","go","do"): app.dash(); app.save()
     app.save()
 if __name__=="__main__": main()
-
-  #___end___#

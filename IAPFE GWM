@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# IAPFE-W v11 - Dynamic SimA + Strict One-Way API + Combinatorial Hidden World
+# IAPFE-W v12 - Dynamic SimA + Strict One-Way API + Combinatorial Hidden World
 # SimA owns ALL truth. SimB NEVER touches SimA internals.
 # Only channel:  SimA.observe() -> obs frozenset
 #                SimB.choose(obs) -> action tuple
@@ -9,12 +9,12 @@
 #  They combine: 2*2*3*2*2*2*2 = 192 hidden combos, x visible states = huge ESS.
 # Math: combinatorial actions = verbs x objects x contexts; schemas lift over
 #  object + location + tool slots, so 1 learned rule can cover dozens of cases.
-# Fixed vs v10: no double tick on sleep, frost/rain/cloud use single tick,
-#  price uses sold decay correctly, buy-wood stock check consistent,
-#  Dreamer core() excludes price/phase/need/sky (exogenous), Codec stable.
+# v12 Additions: Dynamic fauna (fish/deer), flint/stone gathering, spear crafting,
+#  hunting mechanics, Mersenne compression for new items, legacy bugfixes.
 import random, sys, json, os, math, textwrap, bisect
 from collections import Counter, defaultdict
-W=62; SAVE="iapfe_w_brain_v11.json"; FZ=frozenset()
+
+W=62; SAVE="iapfe_w_brain_v12.json"; FZ=frozenset()
 C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'; C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
 def fs(f): return f[0]+"("+",".join(f[1:])+")"
 def fset(s): return " ".join(fs(f) for f in sorted(s)) or "-"
@@ -23,15 +23,14 @@ def wr(s, ind="  "): return "\n".join(textwrap.wrap(s,W,initial_indent=ind,subse
 def pr(s=""): print(s)
 def rule(c="-"): pr(C_CYAN+c*W+C_RESET)
 RUNGS=(1,2,4,8,16); RUNG_FACT={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}; FACT_RUNG={v:k for k,v in RUNG_FACT.items()}
-ITEMS=('coin','seed','hoe','bucket','axe','wood','water','berries','wheat','bread')
+ITEMS=('coin','seed','hoe','bucket','axe','wood','water','berries','wheat','bread','flint','spear','fish','meat')
 def level(n): return min(len(RUNGS), int(n).bit_length()) if n>0 else 0
 def mersenne(n): return (1<<level(n))-1
+
 # ---------------- SimA: private truth, never exposed except via observe() ----------------
 LOCS=['home','field','forest','river','market']
 ADJ={'home':['field','forest','market','river'],'field':['home'],'forest':['home'],'river':['home'],'market':['home']}
 PRICES={'seed':1,'hoe':3,'bucket':2,'axe':3,'wood':1}
-# Hidden factors (SimA only): soil_quality 0/1, pest 0/1, season 0/1/2, merchant_mood 0/1,
-# well_level 0/1, forest_regrow 0/1, luck 0/1  -> 2*2*3*2*2*2*2=192 combos
 class SimA:
     def __init__(s, seed=None):
         s.rng=random.Random(seed); s.reset()
@@ -42,15 +41,13 @@ class SimA:
         # hidden: sampled per episode, change slowly -> SimB must infer from effects
         s.soil_q=s.rng.choice([0,1]); s.pest=s.rng.choice([0,1]); s.season=s.rng.choice([0,1,2])
         s.mood=s.rng.choice([0,1]); s.well=s.rng.choice([0,1]); s.regrow=s.rng.choice([0,1]); s.luck=s.rng.choice([0,1])
-        s.trees=6; s.berries_n=3
+        s.trees=6; s.berries_n=3; s.fish_n=3; s.deer_n=2; s.flint_n=2
     def price(s):
-        # merchant mood shifts price by +-1, season shifts wheat demand
         p=s.base+1-s.sold+(1 if s.mood else -1 if s.sold==0 else 0)
         return max(1,p)
     def band(s):
         p=s.price(); return 'low' if p<=2 else 'mid' if p<=4 else 'high'
     def observe(s):
-        # THE ONLY SimB->world read. No hidden vars leak here.
         f={('at','agent',s.loc)}
         for k,v in s.inv.items():
             for r in RUNGS:
@@ -63,23 +60,33 @@ class SimA:
         if s.cloud>0: f.add(('sky','world','cloudy'))
         f.add(('phase','world','night' if s.t%24>=16 else 'day'))
         if s.hunger>=8: f.add(('need','agent','hungry'))
+        if s.loc=='river' and s.fish_n>0: f.add(('fauna','river','fish'))
+        if s.loc=='forest' and s.deer_n>0: f.add(('fauna','forest','deer'))
+        if s.loc=='field' and s.flint_n>0: f.add(('resource','field','flint'))
         return frozenset(f)
     def _spend(s,n=1):
         if s.energy<n: return False
         s.energy-=n; return True
     def apply(s,a):
-        # THE ONLY SimB->world write. Returns next obs only.
         v=a[0]; o=a[1] if len(a)>1 else None; I=s.inv; acted=False
         if v=='go' and o in ADJ.get(s.loc,[]): s.loc=o; acted=True
         elif v=='buy' and s.loc=='market' and o in PRICES and I['coin']>=PRICES[o] and not (o=='wood' and s.stock<=0):
             I['coin']-=PRICES[o]; I[o]+=1; acted=True
             if o=='wood': s.stock-=1
-        elif v=='sell' and s.loc=='market' and o in ('wheat','bread','wood') and I[o]>0:
-            I[o]-=1; I['coin']+= s.price() if o=='wheat' else 4 if o=='bread' else 1; acted=True
+        elif v=='sell' and s.loc=='market' and o in ('wheat','bread','wood','fish','meat') and I[o]>0:
+            I[o]-=1; I['coin']+= s.price() if o=='wheat' else 4 if o in ('bread','fish','meat') else 1; acted=True
             if o=='wheat': s.sold+=1
         elif v=='chop' and o=='tree' and s.loc=='forest' and I['axe']>0 and s.trees>0 and s._spend():
             I['wood']+= 3 if s.luck else 2; s.trees-=1; s.axe_uses+=1; acted=True
             if s.axe_uses>=4: I['axe']-=1; s.axe_uses=0
+        elif v=='gather' and o=='flint' and s.loc=='field' and s.flint_n>0 and s._spend():
+            I['flint']+=1; s.flint_n-=1; acted=True
+        elif v=='craft' and o=='spear' and s.loc=='home' and I['wood']>=1 and I['flint']>=1 and s._spend():
+            I['wood']-=1; I['flint']-=1; I['spear']+=1; acted=True
+        elif v=='hunt' and o=='fish' and s.loc=='river' and I['spear']>0 and s.fish_n>0 and s._spend():
+            I['fish']+=1; s.fish_n-=1; acted=True
+        elif v=='hunt' and o=='deer' and s.loc=='forest' and I['spear']>0 and s.deer_n>0 and s._spend():
+            I['meat']+=1; s.deer_n-=1; acted=True
         elif v=='fetch' and o=='water' and s.loc=='river' and I['bucket']>0 and s._spend():
             I['water']+= 2 if s.well else 1; acted=True
         elif v=='forage' and o=='berries' and s.loc=='forest' and s.berries_n>0 and s._spend():
@@ -96,14 +103,12 @@ class SimA:
             I['wood']-=1; s.fire=10; acted=True
         elif v=='bake' and o=='bread' and s.loc=='home' and s.fire>0 and I['wheat']>=2 and s._spend():
             I['wheat']-=2; I['bread']+=1; acted=True
-        elif v=='eat' and o in ('bread','berries') and I[o]>0:
-            I[o]-=1; s.hunger=max(0,s.hunger-(6 if o=='bread' else 3)); acted=True
+        elif v=='eat' and o in ('bread','berries','fish','meat') and I[o]>0:
+            I[o]-=1; s.hunger=max(0,s.hunger-(6 if o in ('bread','meat') else 3)); acted=True
         elif v=='sleep' and s.loc=='home':
-            s.energy=10; s.stock=3; s.trees=min(6,s.trees+(2 if s.regrow else 1)); s.berries_n=3; acted=True
-            # sleep advances 7 ticks inside tick loop below (single path)
+            s.energy=10; s.stock=3; s.trees=min(6,s.trees+(2 if s.regrow else 1)); s.berries_n=3; s.fish_n=3; s.deer_n=2; s.flint_n=2; acted=True
             for _ in range(7): s._tick()
             return s.observe()
-        # single tick for every non-sleep action (v10 double-ticked sleep)
         s._tick(); return s.observe()
     def _tick(s):
         s.t+=1; s.hunger=min(14,s.hunger+1)
@@ -114,7 +119,6 @@ class SimA:
         if s.wet>0:
             s.wet-=1
             if s.crop and s.frost<=0:
-                # pest slows growth, good soil + season speed it
                 step=1 + (1 if s.soil_q else 0) - (1 if s.pest else 0) + (1 if s.season==2 else 0)
                 s.growth+=max(0,step)
                 if s.crop=='seeded' and s.growth>=4: s.crop='sprout'
@@ -126,10 +130,26 @@ class SimA:
         elif s.rng.random()<0.06: s.cloud=2
         if s.t%12==0: s.base=min(4,max(2,s.base+s.rng.choice([-1,0,1])))
         if s.t%6==0 and s.sold>0: s.sold-=1
-    # god() REMOVED in v11: SimB must never see hidden truth. Use only for dev debugging outside App.
-    def _debug(s): return f"t={s.t} loc={s.loc} hidden soil={s.soil_q} pest={s.pest} season={s.season} mood={s.mood} well={s.well} regrow={s.regrow} luck={s.luck} trees={s.trees} stock={s.stock} frost={s.frost} inv={dict(s.inv)}"
-ACTIONS=([('wait',),('sleep',)]+[('go',x) for x in LOCS+['moon']]+[('buy',x) for x in ('seed','hoe','bucket','axe','wood','bread')]+[('sell',x) for x in ('wheat','bread','wood','seed')]+[('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),('bake','bread'),('eat','bread'),('eat','berries'),('eat','wheat')])
-GOALS=[('has','agent','wheat'),('has','agent','bread'),('crop','field','ripe'),('has','agent','wood'),('fire','home','lit'),('has8','agent','coin'),('has','agent','hoe'),('has','agent','bucket'),('has','agent','axe'),('has','agent','seed'),('soil','field','wet'),('crop','field','sprout')]
+        # Dynamic fauna migration
+        if s.t%8==0:
+            if s.rng.random()<0.3: s.fish_n=min(5, s.fish_n+1)
+            if s.rng.random()<0.3: s.deer_n=min(4, s.deer_n+1)
+            if s.rng.random()<0.3: s.flint_n=min(3, s.flint_n+1)
+
+ACTIONS=(
+    [('wait',),('sleep',)]+[('go',x) for x in LOCS+['moon']]+
+    [('buy',x) for x in ('seed','hoe','bucket','axe','wood','bread')]+
+    [('sell',x) for x in ('wheat','bread','wood','seed','fish','meat')]+
+    [('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),
+     ('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),
+     ('bake','bread'),('eat','bread'),('eat','berries'),('eat','wheat'),
+     ('gather','flint'),('craft','spear'),('hunt','fish'),('hunt','deer')]
+)
+GOALS=[('has','agent','wheat'),('has','agent','bread'),('crop','field','ripe'),('has','agent','wood'),
+       ('fire','home','lit'),('has8','agent','coin'),('has','agent','hoe'),('has','agent','bucket'),
+       ('has','agent','axe'),('has','agent','seed'),('soil','field','wet'),('crop','field','sprout'),
+       ('has','agent','spear'),('has','agent','fish'),('has','agent','meat')]
+
 class KG:
     def __init__(s): s.kind={}; s.meta={}; s.out=defaultdict(list); s.inn=defaultdict(list)
     def node(s,i,k,**m): s.kind[i]=k; s.meta[i]=m
@@ -145,19 +165,24 @@ class KG:
                     if y>act.get(u,0)+1e-9: act[u]=y; nx.add(u)
             fr=nx
         return act
+
 class Op:
     def __init__(s,a,pre,add,dele,ev): s.a,s.pre,s.add,s.dele,s.ev=a,pre,add,dele,ev; s.con=0; s.core=FZ; s.nopre=FZ; s.ever=FZ; s.pidx=[]; s.rem=[]; s.last=0
     conf=property(lambda s: s.ev/(s.ev+s.con+1.0))
+
 class Ent:
     def __init__(s,a,pre,ppre,add,dele,src,conf,ev,tag="",tog=FZ,nopre=FZ,fail=0.0):
         s.a,s.pre,s.ppre,s.add,s.dele,s.src,s.conf,s.ev,s.tag,s.tog,s.nopre,s.fail=a,pre,ppre,add,dele,src,conf,ev,tag,tog,nopre,fail
+
 class Sch:
     def __init__(s,verb,pre,add,dele,members): s.verb,s.pre,s.add,s.dele,s.members=verb,pre,add,dele,members; s.ev=sum(members.values())
     conf=property(lambda s: s.ev/(s.ev+2.0))
     name=lambda s: s.verb+"(?x)"
+
 class Branch:
     __slots__=('st','acts','prob','val','prov','first','seen')
     def __init__(s,st,acts,prob,val,prov,first,seen): s.st,s.acts,s.prob,s.val,s.prov,s.first,s.seen=st,acts,prob,val,prov,first,seen
+
 class Codec:
     def __init__(s): s.idx={}
     def bit(s,f):
@@ -168,8 +193,9 @@ class Codec:
         m=0
         for f in st: m|=1<<s.bit(f)
         return m
+
 class Dreamer:
-    def __init__(s,brain,beam=24,depth=7,budget=500,gamma=0.9,lam=0.6,front=3):
+    def __init__(s,brain,beam=48,depth=12,budget=1000,gamma=0.9,lam=0.6,front=4):
         s.brain=brain; s.beam=beam; s.depth=depth; s.budget=budget; s.gamma=gamma; s.lam=lam; s.front=front; s.codec=Codec()
     @staticmethod
     def core(st): return frozenset(f for f in st if f[0] in ('at','has','soil','crop','fire'))
@@ -224,8 +250,10 @@ class Dreamer:
         if not pick or not pick.acts: return None
         return {'first_state':pick.first,'state':pick.st,'actions':pick.acts,'prob':pick.prob,'score':s.score(pick),'provenance':pick.prov,'expanded':expanded,'action':pick.acts[0]}
     def recommend(s,state,goal=None): return s.imagine(state,goal)
+
 def lift(fs_,c): return frozenset(tuple('?x' if (i>0 and x==c) else x for i,x in enumerate(f)) for f in fs_)
 def ground(fs_,c): return frozenset(tuple(c if x=='?x' else x for x in f) for f in fs_)
+
 class Brain:
     def __init__(s): s.tr=[]; s.cur_ep=1; s.timers=[]; s.hyps=[]; s.alts={}; s.exo=set(); s.own=set(); s.toggles=set(); s.ops=[]; s.schemas=[]; s.ent=defaultdict(list); s.adders=defaultdict(list); s.nsamp=Counter(); s.seen={}; s.clock={}; s.effs=[]; s.epstart=[]; s.g=None; s._gn=-1; s.rebuild(True)
     def add(s,b,a,af,Tb,Ta): s.tr.append((b,tuple(a),af,len(s.tr)+1,Tb,Ta,s.cur_ep)); s.rebuild()
@@ -292,25 +320,22 @@ class Brain:
         for o in s.ops:
             if len(o.a)!=2 or o.ev<2: continue
             c=o.a[1]; key=(o.a[0],lift(o.core,c),lift(o.add,c),lift(o.dele,c)); g[key][c]=g[key].get(c,0)+o.ev
-        # v11: also lift over LOCATION slot (f[2] when f[0]=='at') for go-verb generalization
         g2=defaultdict(dict)
         for o in s.ops:
             if len(o.a)!=2 or o.ev<2: continue
             c=o.a[1]
-            # second schema family: abstract the object AND the location token inside facts
             def lift2(fs_):
                 out=set()
                 for f in fs_:
                     nf=[]
                     for i,x in enumerate(f):
                         if x==c: nf.append('?x')
-                        elif i==2 and f[0]=='at': nf.append('?loc')
+                        elif i==2 and f[0] in ('at','fauna','resource'): nf.append('?loc')
                         else: nf.append(x)
                     out.add(tuple(nf))
                 return frozenset(out)
             key=(o.a[0]+':loc',lift2(o.core),lift2(o.add),lift2(o.dele)); g2[key][c]=g2[key].get(c,0)+o.ev
         schemas=[Sch(k[0],k[1],k[2],k[3],m) for k,m in g.items() if len(m)>=2]
-        # loc-schemas stored with verb suffix stripped for matching in index()
         for k,m in g2.items():
             if len(m)>=2: schemas.append(Sch(k[0],k[1],k[2],k[3],m))
         s.schemas=schemas
@@ -325,7 +350,6 @@ class Brain:
                 for sc in s.schemas:
                     verb=sc.verb.split(':')[0]
                     if verb!=a[0]: continue
-                    # ground ?x -> a[1], ?loc -> a[1] for go actions (best-effort)
                     def grd(fs_):
                         out=set()
                         for f in fs_:
@@ -512,8 +536,10 @@ class Brain:
                 nb[st]+=p*pf
             beam=dict(sorted(nb.items(),key=lambda x:-x[1])[:topn]); tot=sum(beam.values()); beam={k:v/tot for k,v in beam.items()}; hops.append((a,dict(beam)))
         return hops
+
 def abskey(st): return frozenset(f for f in st if f[0] not in ('phase','need','sky','price'))
-def cell(st): return frozenset(f for f in st if f[0] in ('at','has','soil','crop','fire'))
+def cell(st): return frozenset(f for f in st if f[0] in ('at','has','soil','crop','fire','fauna','resource'))
+
 class App:
     def __init__(s,seed=None):
         s.w=SimA(seed); s.b=Brain(); s.rng=random.Random(seed); s.T=0; s.ep=1; s.vis=Counter(); s.stat=Counter(); s.astat=Counter(); s.gen=[]; s.dreamer=Dreamer(s.b); s.dream_stat=Counter(); s.dream_log=[]; s.pending_dream=None; s.cover=Counter(); s.archive={}; s.path=[]; s.replay=[]; s.chunk=0; s.archive[cell(s.w.observe())]={'path':[],'n':0}
@@ -527,7 +553,7 @@ class App:
             dream_ok=Dreamer.core(af)==Dreamer.core(pending['first_state']); s.dream_stat[('first_step',dream_ok)]+=1; s.dream_log.append({'t':len(s.b.tr)+1,'action':a,'ok':dream_ok,'prob':pending['prob'],'score':pending['score'],'actions':pending['actions'],'first_state':pending['first_state'],'terminal_state':pending['state'],'provenance':pending['provenance']}); del s.dream_log[:-32]
         t=len(s.b.tr)+1
         if a!=('wait',): s.stat[(src,ok,chg)]+=1; s.astat[(a,ok)]+=1
-        if src in ('schema','abduced'): s.gen.append((t,a,e.tag,ok,src))
+        if src in ('schema','abduced'): s.gen.append((t,a,e.tag,ok,src)); del s.gen[:-64]
         s.vis[(abskey(b),a)]+=1; s.b.add(b,a,af,s.T,s.T+dt); s.T+=dt
         if af!=b: s.path.append(a)
         c=cell(af)
@@ -591,11 +617,11 @@ class App:
         st=s.w.observe(); inv={}
         for f in st:
             if f[0] in FACT_RUNG: inv[f[2]]=max(inv.get(f[2],0),FACT_RUNG[f[0]])
-        o=[C_BOLD+"inv: "+C_RESET+(" ".join("%s>=%d"%kv for kv in sorted(inv.items())) or "-")]; o.append(C_BOLD+"world: "+C_RESET+" ".join(fs(f) for f in sorted(st) if f[0] in ('at','soil','crop','fire','sky','price','phase','need'))); return "\n".join(wr(x," ") for x in o)
+        o=[C_BOLD+"inv: "+C_RESET+(" ".join("%s>=%d"%kv for kv in sorted(inv.items())) or "-")]; o.append(C_BOLD+"world: "+C_RESET+" ".join(fs(f) for f in sorted(st) if f[0] in ('at','soil','crop','fire','sky','price','phase','need','fauna','resource'))); return "\n".join(wr(x," ") for x in o)
     def acc(s):
         tot=sum(s.stat.values()); good=sum(v for (a,ok,c),v in s.stat.items() if ok); ch=sum(v for (a,ok,c),v in s.stat.items() if c); chg=sum(v for (a,ok,c),v in s.stat.items() if ok and c); return (("%d%%"%(100*good/tot)) if tot else "-"),(("%d%%"%(100*chg/ch)) if ch else "-")
     def dash(s):
-        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-W v11  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET); pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d"%(len(b.ops),len(b.schemas),len(b.timers),len(b.hyps),len(s.archive))); dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]; pr("dream first-step tests %d | validated %d | missed %d"%(dp+dm,dp,dm)); ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
+        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-W v12  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET); pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d"%(len(b.ops),len(b.schemas),len(b.timers),len(b.hyps),len(s.archive))); dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]; pr("dream first-step tests %d | validated %d | missed %d"%(dp+dm,dp,dm)); ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
     def show_hyp(s):
         rule(); pr(C_CYAN+C_BOLD+"LATENT HYPOTHESES (SimB inspection)"+C_RESET)
         if not s.b.hyps: pr("  none")
@@ -691,8 +717,13 @@ class App:
         pr("latent hyps %d"%len(b.hyps)); rule()
     def show_mers(s):
         rule(); pr(C_CYAN+C_BOLD+"MERSENNE LADDER"+C_RESET); pr("rungs %s masks %s"%(" ".join(str(r) for r in RUNGS)," ".join(bin((1<<k)-1)[2:] for k in range(1,len(RUNGS)+1))))
+        inv={}
+        for f in s.w.observe():
+            if f[0] in FACT_RUNG:
+                item = f[2]
+                inv[item] = max(inv.get(item,0), FACT_RUNG[f[0]])
         for k in ITEMS:
-            n=s.w.inv.get(k,0) if hasattr(s.w,'inv') else 0; Lv=level(n); m=mersenne(n); pr("%-8s %4d L=%d mask=%s"%(k,n,Lv,bin(m)[2:].zfill(len(RUNGS))))
+            n=inv.get(k,0); Lv=level(n); m=mersenne(n); pr("%-8s %4d L=%d mask=%s"%(k,n,Lv,bin(m)[2:].zfill(len(RUNGS))))
         rule()
     def show_schemas(s):
         rule(); pr(C_CYAN+C_BOLD+"LIFTED SCHEMAS"+C_RESET)
@@ -717,23 +748,31 @@ class App:
     def show_api(s):
         rule(); pr(C_CYAN+C_BOLD+"API CONTRACT (one-way)"+C_RESET); pr("  SimB -> SimA : apply(action) only"); pr("  SimA -> SimB : observe() only (frozenset of facts)"); pr("  SimB NEVER reads SimA.inv / .t / hidden / rng / _debug()"); pr("  SimB learns ONLY from (obs_before, action, obs_after, dt)"); pr("  Hidden combos: 2*2*3*2*2*2*2 = 192  (soil,pest,season,mood,well,regrow,luck)"); rule()
     def save(s):
-        try: json.dump({'ep':s.b.cur_ep,'T':s.T,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]},open(SAVE,"w")); return True
+        try:
+            with open(SAVE, "w") as f:
+                json.dump({'version':12, 'ep':s.b.cur_ep,'T':s.T,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]}, f)
+            return True
         except Exception: return False
     def load(s):
         try:
-            d=json.load(open(SAVE)); s.b.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.b.cur_ep=d['ep']+1; s.T=d['T']; s.b.rebuild(True); s.b.abduce(); s.b.index(); s.new_episode(); return len(s.b.tr)
+            with open(SAVE, "r") as f:
+                d=json.load(f)
+            if d.get('version') != 12: return 0
+            s.b.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.b.cur_ep=d['ep']+1; s.T=d['T']; s.b.rebuild(True); s.new_episode(); return len(s.b.tr)
         except Exception: return 0
-HELP=f"""{C_BOLD}IAPFE-W v11 Commands{C_RESET}
+
+HELP=f"""{C_BOLD}IAPFE-W v12 Commands{C_RESET}
  {C_CYAN}<enter>{C_RESET} one curious step  {C_CYAN}x N{C_RESET} N steps  {C_CYAN}go GOAL [N]{C_RESET} autopilot
  {C_CYAN}plan GOAL{C_RESET} dream  {C_CYAN}trace GOAL{C_RESET} forecast  {C_CYAN}do VERB OBJ{C_RESET} manual
  {C_CYAN}why FACT{C_RESET} why  {C_CYAN}dash|ops|sch|clock|hyp|nmd|cis|graph|acc|disc|dream|api{C_RESET} views
  {C_CYAN}ess{C_RESET} state space  {C_CYAN}mers{C_RESET} ladder  {C_CYAN}ep{C_RESET} new episode  {C_CYAN}wipe save load demo quit
-goals: wheat bread ripe sprout wet wood fire coin hoe bucket axe seed"""
+goals: wheat bread ripe sprout wet wood fire coin hoe bucket axe seed spear fish meat"""
+
 def parse_action(app,parts):
     if not parts: return None
     verb=parts[0].lower(); obj=parts[1].lower() if len(parts)>1 else None
     if verb in ('go','move','walk') and obj=='to' and len(parts)>2: obj=parts[2].lower()
-    aliases={'make':'light','create':'light','start':'light','get':'buy','purchase':'buy','collect':'forage','gather':'forage','pick':'harvest','reap':'harvest','rest':'sleep','nap':'sleep'}
+    aliases={'make':'craft','create':'craft','start':'light','get':'buy','purchase':'buy','collect':'forage','gather':'gather','pick':'harvest','reap':'harvest','rest':'sleep','nap':'sleep','fish':'hunt','kill':'hunt'}
     if verb in aliases: verb=aliases[verb]
     for a in ACTIONS:
         if a[0]==verb:
@@ -745,21 +784,23 @@ def parse_action(app,parts):
         for a in ACTIONS:
             if a[0]==verb and a[1]==obj: return a
     return None
+
 def demo(app,n=900):
     pr(C_MAGENTA+C_BOLD+"DEMO: explore %d steps, then goals"%n+C_RESET)
     for _ in range(n):
         line=app.xstep()
         if "NEW" in line and len(app.b.tr)%3==0: pr(line)
     app.dash(); app.show_schemas()
-    for g in ('wheat','bread'):
+    for g in ('spear','fish'):
         f=app.resolve(g)
         if not f: continue
         app.new_episode(); pr("\n>>> EPISODE %d GOAL %s"%(app.ep,fs(f))); app.show_plan(f,tracing=True); app.go(f,250,quiet=True)
     app.show_schemas(); app.dash(); app.show_ess()
+
 def main():
     app=App(seed=None)
     if "demo" in sys.argv: demo(app); return
-    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-W v11 - one-way API + dynamic hidden world"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
+    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-W v12 - one-way API + dynamic hidden world"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
     while True:
         try: raw=input(f"{C_CYAN}iapfe>{C_RESET} ").strip()
         except (EOFError,KeyboardInterrupt): break
@@ -771,10 +812,18 @@ def main():
                 for _ in range(int(p[1]) if len(p)>1 else 10):
                     line=app.xstep()
                     if any(k in line for k in ("NEW","MISS","abduced")) or len(app.b.tr)%20==0: pr(line)
-            elif c=="go": f=app.resolve(p[1]); app.go(f,int(p[2]) if len(p)>2 else 80) if f else pr(C_RED+"unknown goal"+C_RESET)
-            elif c=="plan": f=app.resolve(p[1]); app.show_plan(f) if f else pr(C_RED+"unknown goal"+C_RESET)
-            elif c=="trace": f=app.resolve(p[1]); app.show_plan(f,True) if f else pr(C_RED+"unknown goal"+C_RESET)
-            elif c=="why": f=app.resolve(p[1]); app.why(f) if f else pr(C_RED+"unknown fact"+C_RESET)
+            elif c=="go":
+                if len(p)<2: pr(C_RED+"usage: go GOAL [N]"+C_RESET); continue
+                f=app.resolve(p[1]); app.go(f,int(p[2]) if len(p)>2 else 80) if f else pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="plan":
+                if len(p)<2: pr(C_RED+"usage: plan GOAL"+C_RESET); continue
+                f=app.resolve(p[1]); app.show_plan(f) if f else pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="trace":
+                if len(p)<2: pr(C_RED+"usage: trace GOAL"+C_RESET); continue
+                f=app.resolve(p[1]); app.show_plan(f,True) if f else pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="why":
+                if len(p)<2: pr(C_RED+"usage: why FACT"+C_RESET); continue
+                f=app.resolve(p[1]); app.why(f) if f else pr(C_RED+"unknown fact"+C_RESET)
             elif c=="do": a=parse_action(app,p[1:]); pr(app.act(a,'MAN')) if a else pr(C_RED+"Could not parse action."+C_RESET)
             elif c=="dash": app.dash()
             elif c=="ops": app.show_ops(p[1] if len(p)>1 else "")
@@ -790,7 +839,7 @@ def main():
             elif c=="ess": app.show_ess()
             elif c in ("mers","mersenne"): app.show_mers()
             elif c=="api": app.show_api()
-            elif c=="world": pr(C_RED+"blocked in v11: SimB cannot see SimA truth. Use dash/obs only."+C_RESET)
+            elif c=="world": pr(C_RED+"blocked in v12: SimB cannot see SimA truth. Use dash/obs only."+C_RESET)
             elif c=="ep": app.new_episode(); pr("new episode, brain kept")
             elif c=="wipe": app.b=Brain(); app.dreamer=Dreamer(app.b); app.pending_dream=None; app.dream_stat.clear(); app.dream_log=[]; app.cover.clear(); app.stat.clear(); app.astat.clear(); app.gen=[]; app.archive={}; pr(C_YELLOW+"brain wiped"+C_RESET)
             elif c=="save": pr("saved" if app.save() else "save failed")
@@ -800,4 +849,5 @@ def main():
         except Exception as ex: pr(C_RED+"error: %r"%(ex,)+C_RESET)
         if c in ("s","x","go","do"): app.dash(); app.save()
     app.save()
+
 if __name__=="__main__": main()

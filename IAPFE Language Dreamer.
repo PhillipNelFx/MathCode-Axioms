@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-# IAPFE-L v1.0.1 - Dynamic SimA + Strict One-Way API + Combinatorial Language World
-# SimA is the Grammar Engine. SimB is the Language Learner.
-# SimB learns ONLY from (context, token_added, new_context). No hidden rules given.
+# IAPFE-L v2.0 - Dynamic SimA + Strict One-Way API + Combinatorial Language World
+# Fixes: Curiosity loop (failure reward), Repetition penalty, Clear boost.
+# Expands: New vocabulary (4,5,-,/,bird,fish,flies,swims,=), Equation logic.
 import random, sys, json, os, math, textwrap, bisect
 from collections import Counter, defaultdict
 
-W=62; SAVE="iapfe_l_brain_v1.json"; FZ=frozenset()
+W=62; SAVE="iapfe_l_brain_v2.json"; FZ=frozenset()
 C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'; C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
 def fs(f): return f[0]+"("+",".join(f[1:])+")"
 def fset(s): return " ".join(fs(f) for f in sorted(s)) or "-"
@@ -18,12 +18,13 @@ RUNGS=(1,2,4,8,16); RUNG_FACT={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}; F
 def level(n): return min(len(RUNGS), int(n).bit_length()) if n>0 else 0
 def mersenne(n): return (1<<level(n))-1
 
-# Vocabulary
-NUMBERS = ('1','2','3')
-OPERATORS = ('+','*')
-NOUNS = ('cat','dog')
-VERBS = ('runs','sleeps')
-VOCAB = NUMBERS + OPERATORS + NOUNS + VERBS
+# Expanded Vocabulary
+NUMBERS = ('1','2','3','4','5')
+OPERATORS = ('+','*','-','/')
+EQUALS = ('=',)
+NOUNS = ('cat','dog','bird','fish')
+VERBS = ('runs','sleeps','flies','swims')
+VOCAB = NUMBERS + OPERATORS + NOUNS + VERBS + EQUALS
 
 class SimA:
     def __init__(s, seed=None):
@@ -33,48 +34,43 @@ class SimA:
         s.t = 0
     def observe(s):
         f=set()
-        # Mersenne Compression based on sequence length
         n = len(s.seq)
         for r in RUNGS:
             if n >= r: f.add((RUNG_FACT[r], 'length', 'seq'))
         
-        # Syntactic Decoder (Grammar Rules)
+        # Syntactic Decoder
         if not s.seq:
             f.add(('expects', 'start'))
         else:
             last = s.seq[-1]
             if last in NUMBERS:
                 if len(s.seq) == 1: f.add(('expects', 'operator'))
-                elif len(s.seq) == 3: f.add(('complete', 'math'))
+                elif len(s.seq) == 3: f.add(('expects', 'equals'))
+                elif len(s.seq) == 5: f.add(('complete', 'equation'))
             elif last in OPERATORS:
+                f.add(('expects', 'number'))
+            elif last in EQUALS:
                 f.add(('expects', 'number'))
             elif last in NOUNS:
                 f.add(('expects', 'verb'))
             elif last in VERBS:
                 if len(s.seq) == 2: f.add(('complete', 'sentence'))
                 
-        # Keep track of what we actually have for the Dreamer
         if s.seq:
             f.add(('has', 'token', s.seq[-1]))
-            
         return frozenset(f)
     def apply(s,a):
         v=a[0]; token=a[1] if len(a)>1 else None
         if v == 'add' and token in VOCAB:
             s.seq.append(token)
-            # If completed, automatically flush to start new sentence
-            if ('complete', 'math') in s.observe() or ('complete', 'sentence') in s.observe():
-                s.t += 1
-                # We don't auto-reset here so the agent can observe the completion
         elif v == 'clear':
             s.seq = []
         s.t += 1
         return s.observe()
 
 ACTIONS = [('add', t) for t in VOCAB] + [('clear',), ('wait',)]
-GOALS = [('complete', 'math'), ('complete', 'sentence')]
+GOALS = [('complete', 'math'), ('complete', 'equation'), ('complete', 'sentence')]
 
-# ---- Standard IAPFE Architecture ----
 class KG:
     def __init__(s): s.kind={}; s.meta={}; s.out=defaultdict(list); s.inn=defaultdict(list)
     def node(s,i,k,**m): s.kind[i]=k; s.meta[i]=m
@@ -137,7 +133,6 @@ class Dreamer:
                 if k in seen: continue
                 seen.add(k); out.append((a,e,nxt))
         return out
-    # RESTORED METHOD HERE
     def outcomes(s,st,a): return {Dreamer.core(nxt) for _,_,nxt in s.candidates(st,a)}
     def imagine(s,state,goal=None):
         root=frozenset(state); known=set(s.brain.seen)
@@ -479,14 +474,29 @@ class App:
             if b.tr[m][6]==b.cur_ep and not b.nzs(m) and b.tr[m][1]!=('wait',): nulls+=1
         silent={a for a in ACTIONS if not any(o.a==a for o in b.ops) and a!=('wait',)}
         for a in ACTIONS:
-            e=b.predict(st,a); n=b.nsamp[a]; sc=s.rng.random()*0.6+(2.0 if n==0 else 1.0 if n<3 else 0); sc-=0.4*s.vis[(abskey(st),a)]
+            e=b.predict(st,a); n=b.nsamp[a]; sc=s.rng.random()*0.6+(2.0 if n==0 else 1.0 if n<3 else 0)
+            # Fix 1: Repetition Penalty (Break Dark Room)
+            sc-=2.0*s.vis[(abskey(st),a)]
+            
             if len(a)==2 and any(a[1] in t for t in toks): sc+=0.7
             if e: sc+=1.5*len([f for f in e.add if f not in b.seen])+0.6
             if a==('wait',): sc+=2.5 if n<3+len(b.tr)//40 else -0.7
             if nulls>=4 and a in silent: sc+=2.0
             if gt and len(a)==2 and a[1] in gt: sc+=1.2
             sc+=1.8*rel.get('a:'+L(a),0)
-            if dream and a==dream['action']: sc+=2.2+max(0.0,min(1.5,0.25*dream['score']))
+            
+            # Fix 2: Clear Boost when sequence is too long
+            if ('has16','length','seq') in st and a==('clear',): sc+=10.0
+            
+            # Fix 3: Dream Logic (Don't blindly follow failures)
+            if dream and a==dream['action']:
+                # Check if the predicted action actually adds new facts or completes a goal
+                if len(e.add if e else []) > 0 or (goal and goal in dream['state']):
+                    sc+=2.2+max(0.0,min(1.5,0.25*dream['score']))
+                else:
+                    # If the dream predicts a failure or null step, penalize it
+                    sc-=5.0
+            
             if sc>best: best,ba=sc,a
         if dream and ba==dream['action']: s.pending_dream=dream
         return ba
@@ -519,7 +529,7 @@ class App:
     def acc(s):
         tot=sum(s.stat.values()); good=sum(v for (a,ok,c),v in s.stat.items() if ok); ch=sum(v for (a,ok,c),v in s.stat.items() if c); chg=sum(v for (a,ok,c),v in s.stat.items() if ok and c); return (("%d%%"%(100*good/tot)) if tot else "-"),(("%d%%"%(100*chg/ch)) if ch else "-")
     def dash(s):
-        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-L v1.0  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET); pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d"%(len(b.ops),len(b.schemas),len(b.timers),len(b.hyps),len(s.archive))); dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]; pr("dream first-step tests %d | validated %d | missed %d"%(dp+dm,dp,dm)); ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
+        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-L v2.0  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET); pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d"%(len(b.ops),len(b.schemas),len(b.timers),len(b.hyps),len(s.archive))); dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]; pr("dream first-step tests %d | validated %d | missed %d"%(dp+dm,dp,dm)); ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
     def show_hyp(s):
         rule(); pr(C_CYAN+C_BOLD+"LATENT HYPOTHESES (SimB inspection)"+C_RESET)
         if not s.b.hyps: pr("  none")
@@ -558,23 +568,23 @@ class App:
     def save(s):
         try:
             with open(SAVE, "w") as f:
-                json.dump({'version':1, 'ep':s.b.cur_ep,'T':s.T,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]}, f)
+                json.dump({'version':2, 'ep':s.b.cur_ep,'T':s.T,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]}, f)
             return True
         except Exception: return False
     def load(s):
         try:
             with open(SAVE, "r") as f:
                 d=json.load(f)
-            if d.get('version') != 1: return 0
+            if d.get('version') != 2: return 0
             s.b.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.b.cur_ep=d['ep']+1; s.T=d['T']; s.b.rebuild(True); s.new_episode(); return len(s.b.tr)
         except Exception: return 0
 
-HELP=f"""{C_BOLD}IAPFE-L v1.0 Commands{C_RESET}
+HELP=f"""{C_BOLD}IAPFE-L v2.0 Commands{C_RESET}
  {C_CYAN}<enter>{C_RESET} one curious step  {C_CYAN}x N{C_RESET} N steps  {C_CYAN}go GOAL [N]{C_RESET} autopilot
  {C_CYAN}plan GOAL{C_RESET} dream  {C_CYAN}do VERB OBJ{C_RESET} manual
  {C_CYAN}dash|ops|sch|hyp|api|mers{C_RESET} views
  {C_CYAN}ess{C_RESET} state space  {C_CYAN}ep{C_RESET} new episode  {C_CYAN}wipe save load demo quit
-goals: complete_math complete_sentence"""
+goals: complete_math complete_equation complete_sentence"""
 
 def parse_action(app,parts):
     if not parts: return None
@@ -594,7 +604,7 @@ def demo(app,n=900):
 def main():
     app=App(seed=None)
     if "demo" in sys.argv: demo(app); return
-    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-L v1.0 - one-way API + language world"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
+    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-L v2.0 - one-way API + language world"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
     while True:
         try: raw=input(f"{C_CYAN}iapfe>{C_RESET} ").strip()
         except (EOFError,KeyboardInterrupt): break

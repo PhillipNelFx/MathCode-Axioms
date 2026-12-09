@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-# IAPFE-L v3.2 — Proof-Carrying Dreams
+# IAPFE-L v3.3.1 — Proof-Carrying Dreams + Space & Phrase Generalization
 # SimA (USS): private transition model + independent lexical authority.
 # SimB (ESS): learns from observe/apply only; never reads SimA internals.
 #
-# Optional lexicon: iapfe_lexicon.txt, one lowercase word per line.
-# The lexicon is held only by SimA. It is independent of the training dictionary.
-# A lexical verdict is separate from a grammar verdict and from proof integrity.
+# Core doctrine (unchanged):
+#   Why worry about RAM when you can DREAM?
+#   Store Structure. Imagine Possibilities.
+#   Less Memorisation. More Imagination.
+#
+# Combinatorial claim:
+#   A small set of true operators/schemas + symbols generates an ocean of
+#   reachable sequences in Effective State Space. SimA independently judges.
+#
+# Optional lexicon: iapfe_lexicon.txt, one lowercase word/phrase per line.
+# Lexical verdict is separate from grammar verdict and from proof integrity.
 
 import random, sys, json, os, math, textwrap, bisect, time, hashlib
 from collections import Counter, defaultdict
@@ -15,6 +23,8 @@ SAVE="iapfe_l_brain_v3.json"
 LEXICON_FILE="iapfe_lexicon.txt"
 FZ=frozenset()
 ALPHABET=tuple("abcdefghijklmnopqrstuvwxyz")
+SPACE=' '
+SYMBOLS=ALPHABET+(SPACE,)
 C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'
 C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
 
@@ -46,34 +56,40 @@ cart care card dark park part star start stop step
 water paper table little apple sun sunny rain rainy house horse mouse home hope hot hat tomato to too two
 """.split()
 
-def bigram_table(words):
+PHRASES=[
+    "a cat", "the dog", "cat dog", "to the", "in the", "on the",
+    "a dog", "the cat", "the phone", "the photo", "a book", "the house",
+    "the farm", "to go", "in time", "a phase", "the child", "on farm"
+]
+
+def bigram_table(sequences):
     out=set()
-    for word in words:
+    for seq in sequences:
         prev='^'
-        for ch in word:
+        for ch in seq:
             out.add((prev,ch)); prev=ch
     return out
 
 def load_lexicon(path=LEXICON_FILE):
-    """Return (words, source-status). Never silently claim a complete lexicon."""
     if not os.path.isfile(path):
         return None, "not installed"
-    words=set()
+    entries=set()
     try:
         with open(path,"r",encoding="utf-8") as f:
             for line in f:
-                word=line.strip().lower()
-                if not word or word.startswith("#"): continue
-                if all(ch in ALPHABET for ch in word): words.add(word)
-        return words, "external file: %s (%d entries)"%(path,len(words))
+                entry=line.strip().lower()
+                if not entry or entry.startswith("#"): continue
+                if all(ch in SYMBOLS for ch in entry): entries.add(entry)
+        return entries, "external file: %s (%d entries)"%(path,len(entries))
     except OSError as exc:
         return None, "unavailable: %s"%exc
 
 class SimA:
-    """USS verifier. Its private word set and transition table are never exposed to SimB."""
-    def __init__(self, words=None, lexicon=None, lexicon_status=None, seed=None):
+    def __init__(self, words=None, phrases=None, lexicon=None, lexicon_status=None, seed=None):
         self.words=set(WORDS if words is None else words)
-        self.bi=bigram_table(self.words)
+        self.phrases=set(PHRASES if phrases is None else phrases)
+        self.lexicon_for_complete = self.words | self.phrases
+        self.bi=bigram_table(list(self.words) + list(self.phrases))
         self.lexicon=None if lexicon is None else set(lexicon)
         self.lexicon_status=lexicon_status or ("curated fallback" if lexicon is None else "external")
         self.rng=random.Random(seed); self.reset()
@@ -84,11 +100,12 @@ class SimA:
             if n>=rung: facts.add((RUNG_FACT[rung],'length','seq'))
         facts.add(('expects','start') if not self.seq else ('last',self.seq[-1]))
         if self.dead: facts.add(('state','dead'))
-        elif self.seq and "".join(self.seq) in self.words: facts.add(('complete','word'))
+        elif self.seq and "".join(self.seq) in self.lexicon_for_complete:
+            facts.add(('complete','word'))
         return frozenset(facts)
     def apply(self, action):
         verb=action[0]
-        if verb=='add' and len(action)>1 and action[1] in ALPHABET and not self.dead:
+        if verb=='add' and len(action)>1 and action[1] in SYMBOLS and not self.dead:
             prev=self.seq[-1] if self.seq else '^'
             self.seq.append(action[1])
             if (prev,action[1]) not in self.bi: self.dead=True
@@ -97,38 +114,34 @@ class SimA:
         self.t+=1
         return self.observe()
     def verify(self, certificate):
-        """Check claims without returning private USS rules or lexical contents."""
-        word=certificate.get("word","")
+        candidate=certificate.get("word","")
         steps=certificate.get("steps",[])
-        if not word or any(c not in ALPHABET for c in word):
+        if not candidate or any(c not in SYMBOLS for c in candidate):
             return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN",
-                    "reason":"candidate must contain lowercase a-z only"}
-        if len(steps)!=len(word):
+                    "reason":"candidate must contain only a-z and space"}
+        if len(steps)!=len(candidate):
             return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN",
                     "reason":"certificate length does not match candidate"}
-        # Verify certificate integrity and its claimed prefix sequence.
         prefix=""
         proof_ok=True
         for i,step in enumerate(steps):
-            expected={"index":i,"letter":word[i],"prefix":prefix}
+            expected={"index":i,"letter":candidate[i],"prefix":prefix}
             if any(step.get(k)!=v for k,v in expected.items()):
                 proof_ok=False; break
-            if step.get("source") not in ("ground","class_guess","unknown"):
+            if step.get("source") not in ("ground","class_guess","unknown","schema"):
                 proof_ok=False; break
-            prefix+=word[i]
+            prefix+=candidate[i]
         if not proof_ok:
             proof="INVALID"
         else:
-            # Integrity means the sequence is internally well-formed, not that its
-            # ESS inference is true or that the word is valid English.
             proof="STRUCTURALLY_WELL_FORMED"
         prev='^'; rejected=[]
-        for ch in word:
+        for ch in candidate:
             if (prev,ch) not in self.bi: rejected.append((prev,ch))
             prev=ch
         grammar="ACCEPTED_BY_SIM_A_BIGRAM_MODEL" if not rejected else "GRAMMAR_CONFLICT"
-        lexical_set=self.lexicon if self.lexicon is not None else self.words
-        lexical=("CONFIRMED_IN_LEXICON" if word in lexical_set else
+        lexical_set=self.lexicon if self.lexicon is not None else self.lexicon_for_complete
+        lexical=("CONFIRMED_IN_LEXICON" if candidate in lexical_set else
                  "NOT_FOUND_IN_LEXICON")
         if self.lexicon is None:
             lexical += "_CURATED_FALLBACK"
@@ -137,7 +150,7 @@ class SimA:
                 "lexicon_source":self.lexicon_status,
                 "note":"Bigram acceptance is not a proof of English lexical validity; lexicon absence is not proof of non-word."}
 
-ACTIONS=[('add',c) for c in ALPHABET]+[('clear',),('wait',)]
+ACTIONS=[('add',c) for c in SYMBOLS]+[('clear',),('wait',)]
 GOALS=[('complete','word')]
 
 class Op:
@@ -163,7 +176,6 @@ def lift(facts, letter):
     return frozenset(tuple('?x' if i>0 and value==letter else value for i,value in enumerate(f)) for f in facts)
 
 class Brain:
-    """ESS. Receives only fact snapshots and action outcomes."""
     def __init__(self):
         self.tr=[]; self.cur_ep=1; self.timers=[]; self.hyps=[]; self.alts={}
         self.exo=set(); self.own=set(); self.toggles=set(); self.ops=[]; self.schemas=[]
@@ -304,12 +316,8 @@ class Brain:
                 if f in nxt: return plan+[e],nxt
         return None
 
-def lift(facts,letter):
-    return frozenset(tuple('?x' if i>0 and x==letter else x for i,x in enumerate(f)) for f in facts)
-
 class Dreamer:
-    """Bounded ESS-only search. Each path carries per-character inference provenance."""
-    def __init__(self,brain,beam=24,depth=7,budget=300):
+    def __init__(self,brain,beam=24,depth=8,budget=400):
         self.brain=brain; self.beam=beam; self.depth=depth; self.budget=budget; self.generated=0
     @staticmethod
     def core(state): return frozenset(f for f in state if f[0] in CORE_PRED)
@@ -321,7 +329,6 @@ class Dreamer:
                 out.append((action,e,(state-e.dele)|e.add))
         return out
     def imagine(self,state,goal=None):
-        # beam items: state, actions, probability, value, proof steps, first state
         beam=[(frozenset(state),[],1.0,0.0,[],None)]
         best=None; expanded=0
         for depth in range(1,self.depth+1):
@@ -349,7 +356,6 @@ class Dreamer:
                         return self._result(item,expanded)
                 if expanded>self.budget: break
             if not pool: break
-            # Deduplicate on core state; retain highest-scoring path.
             unique={}
             for item in pool:
                 key=self.core(item[0]); score=item[3]+.6*math.log(max(1e-12,item[2]))
@@ -371,10 +377,9 @@ class App:
         self.rng=random.Random(seed); self.lexicon,self.lexicon_status=load_lexicon()
         self.fresh()
     def fresh(self):
-        # Training SimA is a separate environment. The verifier gets its own instance
-        # and is called only through verify(certificate).
-        self.w=SimA(self.full-self.held,seed=self.seed)
-        self.verifier=SimA(self.full,lexicon=self.lexicon,lexicon_status=self.lexicon_status,seed=self.seed)
+        self.w=SimA(self.full-self.held, phrases=PHRASES, seed=self.seed)
+        self.verifier=SimA(self.full, phrases=PHRASES, lexicon=self.lexicon,
+                           lexicon_status=self.lexicon_status, seed=self.seed)
         self.b=Brain(); self.T=0; self.ep=1; self.vis=Counter(); self.nullc=Counter()
         self.stat=Counter(); self.astat=Counter(); self.gen=[]; self.dreamer=Dreamer(self.b)
         self.dream_stat=Counter(); self.dream_log=[]; self.pending_dream=None
@@ -483,7 +488,7 @@ class App:
         return (("%d%%"%(100*good/total)) if total else "-"),(("%d%%"%(100*good_changed/changed)) if changed else "-")
     def dash(self):
         a1,a2=self.acc(); b=self.b; rule("=")
-        pr(C_CYAN+C_BOLD+"IAPFE-L v3.2  world t=%d  episode %d  brain steps %d"%(self.w.t,self.ep,len(b.tr))+C_RESET)
+        pr(C_CYAN+C_BOLD+"IAPFE-L v3.3.1  world t=%d  episode %d  brain steps %d"%(self.w.t,self.ep,len(b.tr))+C_RESET)
         pr("rules %d | schemas %d | cells %d | held-out %s"%(len(b.ops),len(b.schemas),len(self.archive),",".join(sorted(self.held)) or "none"))
         passed=self.dream_stat[('first_step',True)]; missed=self.dream_stat[('first_step',False)]
         pr("dream first-step tests %d | validated %d | missed %d | precision %s"%(passed+missed,passed,missed,("%d%%"%(100*passed/(passed+missed))) if passed+missed else "-"))
@@ -507,37 +512,38 @@ class App:
         rule()
     def show_cls(self):
         groups,ok,ctx=self.b.classes(); rule()
-        pr(C_CYAN+C_BOLD+"LETTER CLASSES (distributional equivalence)"+C_RESET)
-        pr("learned legal bigrams: %d of %d possible"%(sum(map(len,ok.values())),27*26))
+        pr(C_CYAN+C_BOLD+"LETTER / SYMBOL CLASSES (distributional equivalence)"+C_RESET)
+        pr("learned legal transitions: %d of %d possible"%(sum(map(len,ok.values())),28*27))
         for i,g in enumerate(groups,1):
-            pr(C_YELLOW+"  class %s: %s"%(chr(64+i)," ".join(g))+C_RESET)
-            pr("     (each follows ~%d different letters)"%(sum(len(ctx[c]) for c in g)//len(g)))
+            pr(C_YELLOW+"  class %s: %s"%(chr(64+i)," ".join(repr(x) if x==' ' else x for x in g))+C_RESET)
+            pr("     (each follows ~%d different symbols)"%(sum(len(ctx[c]) for c in g)//len(g)))
         if not groups: pr("  none yet - run more steps")
         rule()
-    def certificate(self,word):
-        word=word.lower(); ok,bad=self.b.legal_table(); groups,_,_=self.b.classes()
+    def certificate(self,candidate):
+        candidate=candidate.lower(); ok,bad=self.b.legal_table(); groups,_,_=self.b.classes()
         class_of={c:g for g in groups for c in g}; steps=[]; prev='^'
-        for i,ch in enumerate(word):
+        for i,ch in enumerate(candidate):
             if ch in ok.get(prev,()): source='ground'
             elif any(x in ok.get(prev,()) for x in class_of.get(ch,[]) if x!=ch): source='class_guess'
             else: source='unknown'
-            steps.append({"index":i,"letter":ch,"prefix":word[:i],"source":source})
+            steps.append({"index":i,"letter":ch,"prefix":candidate[:i],"source":source})
             prev=ch
-        return {"version":1,"word":word,"steps":steps}
-    def probe(self,word):
-        word=word.lower()
-        if not word or not word.isascii() or not word.isalpha():
-            pr(C_RED+"letters a-z only"+C_RESET); return
-        cert=self.certificate(word); result=self.verifier.verify(cert)
+        return {"version":1,"word":candidate,"steps":steps}
+    def probe(self,candidate):
+        candidate=candidate.lower()
+        if not candidate or any(c not in SYMBOLS for c in candidate):
+            pr(C_RED+"a-z and space only"+C_RESET); return
+        cert=self.certificate(candidate); result=self.verifier.verify(cert)
         ok,bad=self.b.legal_table(); groups,_,_=self.b.classes(); class_of={c:g for g in groups for c in g}
-        pr(C_CYAN+C_BOLD+"PROBE '%s' — ESS proposal / independent USS verification"%word+C_RESET)
+        pr(C_CYAN+C_BOLD+"PROBE '%s' — ESS proposal / independent USS verification"%candidate+C_RESET)
         prev='^'
-        for ch,step in zip(word,cert['steps']):
+        for ch,step in zip(candidate,cert['steps']):
             if ch in bad.get(prev,()): pred="ILLEGAL (learned counter-evidence)"
             elif ch in ok.get(prev,()): pred="legal (learned rule)"
             elif step['source']=='class_guess': pred="tentative (class inference)"
             else: pred="unknown (no ESS evidence)"
-            pr("  %s after %-5s ESS: %-36s source=%s"%(ch,prev,pred,step['source']))
+            disp = repr(ch) if ch==' ' else ch
+            pr("  %s after %-5s ESS: %-36s source=%s"%(disp,repr(prev) if prev==' ' else prev,pred,step['source']))
             prev=ch
         pr("  proof integrity : "+result['proof'])
         pr("  USS grammar     : "+result['grammar'])
@@ -564,7 +570,8 @@ class App:
         rule()
     def show_ess(self):
         ok,_=self.b.legal_table(); groups,_,_=self.b.classes(); pairs=sum(map(len,ok.values()))
-        true_words=len(self.full-self.held); maxlen=6; uss=sum(26**k for k in range(1,maxlen+1))
+        true_words=len(self.full-self.held); maxlen=8
+        uss=sum(len(SYMBOLS)**k for k in range(1,maxlen+1))
         counts={c:1 for c in ok.get('^',())}; totals=[sum(counts.values())]
         for _ in range(maxlen-1):
             nxt=Counter()
@@ -572,20 +579,21 @@ class App:
                 for d in ok.get(c,()): nxt[d]+=n
             counts=nxt; totals.append(sum(counts.values()))
         ess_total=sum(totals); stored=max(1,pairs+len(groups))
-        trie=len({word[:i] for word in self.full-self.held for i in range(1,len(word)+1)})
-        rule(); pr(C_CYAN+C_BOLD+"USS / ESS STRUCTURAL COUNTS"+C_RESET)
-        pr("USS theoretical alphabet strings <=%d chars: %.3e"%(maxlen,uss))
-        pr("SimA training lexicon entries: %d | independent lexical authority: %s"%(len(self.w.words),self.verifier.lexicon_status))
+        trie=len({w[:i] for w in self.full-self.held for i in range(1,len(w)+1)})
+        rule(); pr(C_CYAN+C_BOLD+"USS / ESS STRUCTURAL COUNTS (combinatorial power)"+C_RESET)
+        pr("USS theoretical symbol strings <=%d chars: %.3e"%(maxlen,uss))
+        pr("SimA training lexicon entries: %d words + %d phrases | independent lexical authority: %s"%(len(self.w.words),len(self.w.phrases),self.verifier.lexicon_status))
         pr("ESS operators: %d | schemas: %d"%(len(self.b.ops),len(self.b.schemas)))
         pr("distilled ESS: %d observed pair rules + %d inferred classes = %d items"%(pairs,len(groups),stored))
         pr("ESS strings reachable under learned pair rules (<=%d): %d"%(maxlen,ess_total))
         pr("theoretical alphabet / ESS reachable strings: %.1fx"%(uss/max(1,ess_total)))
         pr("training-word trie nodes: %d | distilled ESS items: %d | ratio %.1fx"%(trie,stored,trie/stored))
         pr("Important: these are representation counts, not a proof of semantic or English-language coverage.")
+        pr("The ocean is generated, not stored. That is the point.")
         rule()
     def save(self):
         try:
-            data={"version":4,"alias":self.alias,"ep":self.b.cur_ep,"T":self.T,"held":sorted(self.held),
+            data={"version":5,"alias":self.alias,"ep":self.b.cur_ep,"T":self.T,"held":sorted(self.held),
                   "tr":[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep]
                         for b,a,af,i,Tb,Ta,ep in self.b.tr]}
             with open(SAVE,"w",encoding="utf-8") as f: json.dump(data,f)
@@ -594,7 +602,7 @@ class App:
     def load(self):
         try:
             with open(SAVE,"r",encoding="utf-8") as f: data=json.load(f)
-            if data.get("version") not in (3,4): return 0
+            if data.get("version") not in (3,4,5): return 0
             self.held=set(data.get('held',[])); self.alias=dict(data.get('alias',{})); self.fresh()
             self.b.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep)
                        for b,a,af,i,Tb,Ta,ep in data['tr']]
@@ -608,7 +616,6 @@ class App:
         pr(C_YELLOW+"brain wiped. held-out words: %s; train again, then probe."%
            (", ".join(sorted(self.held)) or "none")+C_RESET)
 
-# Numeric base-28 encoding and prefix intervals.
 BASE=28; MAXW=12
 def code_map(reverse=True):
     mapping={c:(26-i if reverse else i+1) for i,c in enumerate(ALPHABET)}
@@ -695,8 +702,9 @@ def show_pre(app,prefix):
     pr(wr("%d words: %s"%(len(words),", ".join(words[:30]))," "))
 def show_find(app,q):
     engine=app.engine(); q=q.lower(); rule()
+    aliases_str = ", ".join("%s~%s" % (a, b) for a, b in app.alias.items()) or "none"
     pr(C_CYAN+C_BOLD+"FUZZY FIND '%s'"%q+C_RESET+"  learned vowel set: %s  aliases: %s"%
-       ("".join(engine.cls) or "none",", ".join("%s~%s"%x for x in app.alias.items()) or "none"))
+       ("".join(engine.cls) or "none", aliases_str))
     for distance,_,word in engine.find(q):
         pr("  %-12s dist %.2f similarity %3d%% pattern %s code %d"%
            (word,distance,max(0,100*(1-distance/max(len(q),len(word)))),engine.pattern(word),engine.key[word]))
@@ -719,27 +727,30 @@ def fuzz(app,seed=2):
     pr("(alias column assumes ph~f was taught)"); rule()
 
 def help_text():
-    return f"""{C_BOLD}IAPFE-L v3.2 Commands{C_RESET}
+    return f"""{C_BOLD}IAPFE-L v3.3.1 Commands{C_RESET}
  {C_CYAN}<enter>{C_RESET} one curious step   {C_CYAN}x N{C_RESET} N steps   {C_CYAN}go GOAL [N]{C_RESET} autopilot
- {C_CYAN}plan GOAL{C_RESET} ESS dream       {C_CYAN}do add LETTER|clear{C_RESET} manual action
+ {C_CYAN}plan GOAL{C_RESET} ESS dream       {C_CYAN}do add LETTER|space|clear{C_RESET} manual action
  {C_CYAN}probe WORD{C_RESET} ESS certificate + independent USS verdict
  {C_CYAN}hold W1 W2{C_RESET} held-out test   {C_CYAN}num WORD{C_RESET} base-28 number
  {C_CYAN}pre PREFIX{C_RESET} interval       {C_CYAN}find WORD{C_RESET} fuzzy search
  {C_CYAN}teach ph f{C_RESET} sound alias    {C_CYAN}fuzz{C_RESET} fuzzy accuracy test
  {C_CYAN}cls|dash|ops|sch|api|ess{C_RESET} views   {C_CYAN}ep|wipe|save|load|quit{C_RESET}
-Optional lexical authority: place iapfe_lexicon.txt beside this script, one word per line.
-Without it, lexical verdicts use the limited curated fallback dictionary—not complete English."""
+Optional lexical authority: place iapfe_lexicon.txt beside this script, one word/phrase per line.
+Without it, lexical verdicts use the limited curated fallback dictionary—not complete English.
+Space is now a first-class symbol. The separator function is learnable."""
 
 def parse_action(parts):
     if not parts: return None
     verb=parts[0].lower(); obj=parts[1].lower() if len(parts)>1 else None
-    if verb=='add' and obj in ALPHABET: return ('add',obj)
+    if verb=='add':
+        if obj in ALPHABET: return ('add',obj)
+        if obj in ('space',' ','spc'): return ('add',SPACE)
     if verb=='clear': return ('clear',)
     return None
 
-def demo(app,n=1500):
-    pr(C_MAGENTA+C_BOLD+"DEMO: explore %d steps"%n+C_RESET); app.run(n); app.dash(); app.show_cls(); app.show_ess()
-    for word in ("phone","photo","lurnd","bnick","farm"): app.probe(word)
+def demo(app,n=2000):
+    pr(C_MAGENTA+C_BOLD+"DEMO: explore %d steps (now with space)"%n+C_RESET); app.run(n); app.dash(); app.show_cls(); app.show_ess()
+    for word in ("phone","a cat","the dog","photo","lurnd","a d"): app.probe(word)
     app.alias['ph']='f'; fuzz(app); show_find(app,'fone'); show_find(app,'lurnd')
 
 def main():
@@ -749,7 +760,7 @@ def main():
     app=App(seed=None,held=held)
     if "demo" in sys.argv: demo(app); return
     loaded=app.load()
-    pr(C_CYAN+C_BOLD+"IAPFE-L v3.2 — proof-carrying dreams"+
+    pr(C_CYAN+C_BOLD+"IAPFE-L v3.3.1 — proof-carrying dreams + space"+
        (f" (loaded {loaded} steps)" if loaded else "")+C_RESET)
     pr("Lexical authority: "+app.verifier.lexicon_status); pr(help_text()); app.dash()
     while True:

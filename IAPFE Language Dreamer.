@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-# IAPFE-L v2.0 - Dynamic SimA + Strict One-Way API + Combinatorial Language World
-# Fixes: Curiosity loop (failure reward), Repetition penalty, Clear boost.
-# Expands: New vocabulary (4,5,-,/,bird,fish,flies,swims,=), Equation logic.
-import random, sys, json, os, math, textwrap, bisect
+# IAPFE-L v3.1 - Real dictionary SimA (USS) + learned structure (ESS) + honest metrics
+# SimA : real word list + hidden letter-transition rules (it only answers apply()/observe()).
+# SimB : Brain/Dreamer learn operators + schemas, then discover letter CLASSES by
+#        distributional equivalence (Harris). Dreams run in the ESS, tests run in SimA.
+# v3.1 : numbers (A=26..Z=1, space=27, base 28), prefix=interval, Sukhotin vowel discovery from learned pairs,
+#        sound aliases (teach ph f), fuzzy find, fuzz accuracy test vs plain edit distance.
+# New  : probe WORD (possible vs actual word), hold WORDS (held-out test), cls, real ESS/USS math,
+#        negative cache, dream generated-vs-tested ratio, goal parsing fix, 'plan' command.
+import random, sys, json, os, math, textwrap, bisect, time
 from collections import Counter, defaultdict
 
-W=62; SAVE="iapfe_l_brain_v2.json"; FZ=frozenset()
+W=62; SAVE="iapfe_l_brain_v3.json"; FZ=frozenset()
 C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'; C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
 def fs(f): return f[0]+"("+",".join(f[1:])+")"
 def fset(s): return " ".join(fs(f) for f in sorted(s)) or "-"
@@ -14,62 +19,62 @@ def wr(s, ind="  "): return "\n".join(textwrap.wrap(s,W,initial_indent=ind,subse
 def pr(s=""): print(s)
 def rule(c="-"): pr(C_CYAN+c*W+C_RESET)
 
-RUNGS=(1,2,4,8,16); RUNG_FACT={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}; FACT_RUNG={v:k for k,v in RUNG_FACT.items()}
+LATENTS=False        # no hidden timers/resources in a spelling world; set True to re-enable abduction
+REBUILD_EVERY=10     # rebuild rules every N steps after the first 150 (keeps phones fast)
+RUNGS=(4,8); RUNG_FACT={4:'has4',8:'has8'}; FACT_RUNG={v:k for k,v in RUNG_FACT.items()}
 def level(n): return min(len(RUNGS), int(n).bit_length()) if n>0 else 0
 def mersenne(n): return (1<<level(n))-1
 
-# Expanded Vocabulary
-NUMBERS = ('1','2','3','4','5')
-OPERATORS = ('+','*','-','/')
-EQUALS = ('=',)
-NOUNS = ('cat','dog','bird','fish')
-VERBS = ('runs','sleeps','flies','swims')
-VOCAB = NUMBERS + OPERATORS + NOUNS + VERBS + EQUALS
+# ---------------- THE DICTIONARY (USS) ----------------
+ALPHABET = tuple("abcdefghijklmnopqrstuvwxyz")
+WORDS = """
+phone phase phrase phantom pharmacy dolphin elephant alphabet nephew orphan graph photo paragraph telephone physics
+the then thin think this that those thing three thread throw through thumb
+chat chip check cheese church child chin chair chop each reach teach beach
+ship shop shell shoe shut fish wish dish push brush she
+learn learned learnt turn burn earn heard heart hear near year dear bread head read lead bean beam leaf meat seat team tea sea
+cat dog bird swim swims fly flies run runs walk walks jump jumped jumps want wanted wants look looked looks play played plays help helped helps talk talked talks
+food moon book good room cool tool blue clue glue true drew grew
+make made take took give gave come came love live have
+cart care card dark park part star start stop step
+water paper table little apple sun sunny rain rainy
+house horse mouse home hope hot hat tomato to too two
+""".split()
+
+def bigram_table(words):
+    t=set()
+    for w in words:
+        p='^'
+        for c in w: t.add((p,c)); p=c
+    return t
 
 class SimA:
-    def __init__(s, seed=None):
-        s.rng=random.Random(seed); s.reset()
-    def reset(s):
-        s.seq = []
-        s.t = 0
+    """Universal state space: a real dictionary. SimB never reads internals (one-way API)."""
+    def __init__(s, words=None, seed=None):
+        s.words=set(words or WORDS); s.bi=bigram_table(s.words); s.rng=random.Random(seed); s.reset()
+    def reset(s): s.seq=[]; s.dead=False; s.t=0
     def observe(s):
-        f=set()
-        n = len(s.seq)
+        f=set(); n=len(s.seq)
         for r in RUNGS:
-            if n >= r: f.add((RUNG_FACT[r], 'length', 'seq'))
-        
-        # Syntactic Decoder
-        if not s.seq:
-            f.add(('expects', 'start'))
-        else:
-            last = s.seq[-1]
-            if last in NUMBERS:
-                if len(s.seq) == 1: f.add(('expects', 'operator'))
-                elif len(s.seq) == 3: f.add(('expects', 'equals'))
-                elif len(s.seq) == 5: f.add(('complete', 'equation'))
-            elif last in OPERATORS:
-                f.add(('expects', 'number'))
-            elif last in EQUALS:
-                f.add(('expects', 'number'))
-            elif last in NOUNS:
-                f.add(('expects', 'verb'))
-            elif last in VERBS:
-                if len(s.seq) == 2: f.add(('complete', 'sentence'))
-                
-        if s.seq:
-            f.add(('has', 'token', s.seq[-1]))
+            if n>=r: f.add((RUNG_FACT[r],'length','seq'))
+        if not s.seq: f.add(('expects','start'))
+        else: f.add(('last',s.seq[-1]))
+        if s.dead: f.add(('state','dead'))
+        elif s.seq and "".join(s.seq) in s.words: f.add(('complete','word'))
         return frozenset(f)
     def apply(s,a):
-        v=a[0]; token=a[1] if len(a)>1 else None
-        if v == 'add' and token in VOCAB:
-            s.seq.append(token)
-        elif v == 'clear':
-            s.seq = []
-        s.t += 1
+        v=a[0]
+        if v=='add' and len(a)>1 and a[1] in ALPHABET and not s.dead:
+            p=s.seq[-1] if s.seq else '^'; s.seq.append(a[1])
+            if (p,a[1]) not in s.bi: s.dead=True
+        elif v=='clear': s.seq=[]; s.dead=False
+        s.t+=1
         return s.observe()
 
-ACTIONS = [('add', t) for t in VOCAB] + [('clear',), ('wait',)]
-GOALS = [('complete', 'math'), ('complete', 'equation'), ('complete', 'sentence')]
+ACTIONS = [('add', t) for t in ALPHABET] + [('clear',), ('wait',)]
+GOALS = [('complete', 'word')]
+ENDO=('last','state','expects','complete','has','has2','has4','has8')  # agent-driven facts: never treated as exogenous clock events
+CORE_PRED=('expects','complete','has','length','last','state')
 
 class KG:
     def __init__(s): s.kind={}; s.meta={}; s.out=defaultdict(list); s.inn=defaultdict(list)
@@ -116,10 +121,10 @@ class Codec:
         return m
 
 class Dreamer:
-    def __init__(s,brain,beam=48,depth=12,budget=1000,gamma=0.9,lam=0.6,front=4):
-        s.brain=brain; s.beam=beam; s.depth=depth; s.budget=budget; s.gamma=gamma; s.lam=lam; s.front=front; s.codec=Codec()
+    def __init__(s,brain,beam=24,depth=7,budget=300,gamma=0.9,lam=0.6,front=4):
+        s.brain=brain; s.beam=beam; s.depth=depth; s.budget=budget; s.gamma=gamma; s.lam=lam; s.front=front; s.codec=Codec(); s.generated=0
     @staticmethod
-    def core(st): return frozenset(f for f in st if f[0] in ('expects','complete','has','length'))
+    def core(st): return frozenset(f for f in st if f[0] in CORE_PRED)
     def score(s,br): return br.val+s.lam*math.log(max(1e-12,br.prob))
     def candidates(s,st,only=None):
         out=[]
@@ -144,6 +149,7 @@ class Dreamer:
                     expanded+=1
                     if expanded>s.budget: break
                     if br.acts[-2:]==[a,a]: continue
+                    if ('state','dead') in nxt and a!=('clear',): continue   # a dead dream teaches nothing new
                     gain=len((nxt-br.st)-known); fresh=len(nxt-br.seen); goal_gain=4.0 if goal and goal in nxt and goal not in br.st else 0.0
                     conf=max(0.02,min(0.99,e.conf))*(1.0-min(0.8,e.fail)); nprob=br.prob*conf
                     nval=br.val+(s.gamma**(depth-1))*(1.4*gain+0.35*fresh+goal_gain); nprov=br.prov+((a,e.src,e.tag,round(conf,3)),)
@@ -167,6 +173,7 @@ class Dreamer:
                     if not ev or o.prob>ev[0] or o.val>ev[1]: earlier[k]=(max(o.prob,ev[0] if ev else 0.0),max(o.val,ev[1] if ev else 0.0))
             beam=sorted((o for fr in front.values() for o in fr),key=lambda x:(-s.score(x),-x.prob,len(x.acts)))[:s.beam]
             if goal and any(goal in o.st for o in beam): break
+        s.generated+=expanded
         pick=best_goal or best
         if not pick or not pick.acts: return None
         return {'first_state':pick.first,'state':pick.st,'actions':pick.acts,'prob':pick.prob,'score':s.score(pick),'provenance':pick.prov,'expanded':expanded,'action':pick.acts[0]}
@@ -177,7 +184,9 @@ def ground(fs_,c): return frozenset(tuple(c if x=='?x' else x for x in f) for f 
 
 class Brain:
     def __init__(s): s.tr=[]; s.cur_ep=1; s.timers=[]; s.hyps=[]; s.alts={}; s.exo=set(); s.own=set(); s.toggles=set(); s.ops=[]; s.schemas=[]; s.ent=defaultdict(list); s.adders=defaultdict(list); s.nsamp=Counter(); s.seen={}; s.clock={}; s.effs=[]; s.epstart=[]; s.g=None; s._gn=-1; s.rebuild(True)
-    def add(s,b,a,af,Tb,Ta): s.tr.append((b,tuple(a),af,len(s.tr)+1,Tb,Ta,s.cur_ep)); s.rebuild()
+    def add(s,b,a,af,Tb,Ta):
+        s.tr.append((b,tuple(a),af,len(s.tr)+1,Tb,Ta,s.cur_ep))
+        if len(s.tr)<150 or len(s.tr)%REBUILD_EVERY==0: s.rebuild()
     def eff(s,b,a,af):
         ex,own=s.exo,s.own; ad=frozenset(f for f in af-b if (f,'+') not in ex or (a,(f,'+')) in own); de=frozenset(f for f in b-af if (f,'-') not in ex or (a,(f,'-')) in own); return ad,de
     def rebuild(s,force=False):
@@ -189,7 +198,7 @@ class Brain:
                 acts[k].add(a)
                 if len(C)==1 or sw: solo[k]+=1
             if a==('wait',): ex|=set(C)
-        ex|={k for k in acts if k[0][1]!='agent' and len(acts[k])>=3 and solo[k]>=2}
+        ex|={k for k in acts if k[0][1]!='agent' and k[0][0] not in ENDO and len(acts[k])>=3 and solo[k]>=2}
         occ=defaultdict(Counter)
         for b,a,af,i,Tb,Ta,ep in tr:
             if a==('wait',): continue
@@ -224,7 +233,7 @@ class Brain:
                 nop.add(best); rem=[(b,i) for b,i in rem if best not in b]
             o.nopre=frozenset(nop); o.rem=[i for b,i in rem]; o.con=len(rem); ops.append(o)
         s.ops=sorted(ops,key=lambda o:(o.a,-o.ev)); s.make_schemas()
-        if force or len(tr)%12==0: s.abduce()
+        if LATENTS and (force or len(tr)%12==0): s.abduce()
         s.index()
     @staticmethod
     def essential(o,negb):
@@ -241,8 +250,30 @@ class Brain:
         for o in s.ops:
             if len(o.a)!=2 or o.ev<2: continue
             c=o.a[1]; key=(o.a[0],lift(o.core,c),lift(o.add,c),lift(o.dele,c)); g[key][c]=g[key].get(c,0)+o.ev
-        schemas=[Sch(k[0],k[1],k[2],k[3],m) for k,m in g.items() if len(m)>=2]
-        s.schemas=schemas
+        s.schemas=[Sch(k[0],k[1],k[2],k[3],m) for k,m in g.items() if len(m)>=2]
+    # ---------- NEW: learned legal-bigram table and distributional letter classes ----------
+    def legal_table(s):
+        ok=defaultdict(set); bad=defaultdict(set)
+        for o in s.ops:
+            if o.a[0]!='add' or len(o.a)<2: continue
+            c=o.a[1]; ps={f[1] for f in o.dele if f[0]=='last'}
+            if ('expects','start') in o.dele: ps.add('^')
+            for p in ps:
+                if ('state','dead') in o.add: bad[p].add(c)
+                else: ok[p].add(c)
+        for p in list(bad): bad[p]-=ok.get(p,set())
+        return ok,bad
+    def classes(s,thr=0.4,min_ctx=2):
+        ok,_=s.legal_table(); ctx=defaultdict(set)
+        for p,cs in ok.items():
+            for c in cs: ctx[c].add(p)
+        letters=sorted((c for c in ctx if len(ctx[c])>=min_ctx),key=lambda c:(-len(ctx[c]),c)); cl=[]
+        for c in letters:
+            for g in cl:
+                a,b=ctx[g[0]],ctx[c]
+                if len(a&b)/max(1,len(a|b))>=thr: g.append(c); break
+            else: cl.append([c])
+        return [sorted(g) for g in cl if len(g)>=2],ok,ctx
     def index(s):
         s.ent=defaultdict(list); s.adders=defaultdict(list)
         def put(e):
@@ -256,8 +287,7 @@ class Brain:
                     if verb!=a[0]: continue
                     def grd(fs_):
                         out=set()
-                        for f in fs_:
-                            out.add(tuple(a[1] if x in ('?x','?loc') else x for x in f))
+                        for f in fs_: out.add(tuple(a[1] if x in ('?x','?loc') else x for x in f))
                         return frozenset(out)
                     pre=grd(sc.pre)-s.toggles; put(Ent(a,pre,pre,grd(sc.add),grd(sc.dele),'schema',sc.conf*0.6,sc.ev,sc.name(),FZ,FZ,0.4))
         for i,t in enumerate(s.timers):
@@ -265,26 +295,8 @@ class Brain:
     def predict(s,state,a):
         c=[e for e in s.ent.get(a,[]) if e.src!='timer' and e.pre<=state and not (e.nopre & state)]; base=None
         if c: c.sort(key=lambda e:(e.src!='ground',-len(e.pre),-e.conf)); base=c[0]
-        for h in s.hyps:
-            if h['kind']=='resource' and base and a in h['S'] and s.res_now(h)>=h['theta']: return Ent(a,FZ,FZ,FZ,FZ,'abduced',h['score'],0,'energy',fail=1.0)
-            if h['kind']=='wear' and base and h['a']==a and s.wear_now(h)>=h['theta']: return Ent(a,base.pre,base.ppre,base.add,base.dele|{h['f']},'abduced',h['score'],0,'wear')
         return base
     def nzs(s,m): return bool(s.effs[m][0] or s.effs[m][1])
-    def res_now(s,h,k=None):
-        tr=s.tr; cnt=0
-        for m in range((len(tr) if k is None else k)-1,-1,-1):
-            if tr[m][6]!=s.cur_ep and k is None: break
-            b,a=tr[m][0],tr[m][1]
-            if a==h['b'] and (h['q'] is None or h['q'] in b): break
-            if a in h['S'] and s.nzs(m): cnt+=1
-        return cnt
-    def wear_now(s,h):
-        tr=s.tr; cnt=0
-        for m in range(len(tr)-1,-1,-1):
-            if tr[m][6]!=s.cur_ep: break
-            if h['f'] in tr[m][2]-tr[m][0]: break
-            if tr[m][1]==h['a'] and s.nzs(m): cnt+=1
-        return cnt
     def plan(s,goal,state):
         s.nodes=0; r=s.achieve(goal,state,0,FZ); return r[0] if r else None
     def achieve(s,f,st,d,stack):
@@ -305,109 +317,7 @@ class Brain:
             nxt=(cur-e.dele)|e.add
             if f in nxt: return plan+[e],nxt
         return None
-    def abduce(s): s.timers=s.find_timers(); s.hyps,s.alts=s.find_latents()
-    def find_timers(s):
-        tr=s.tr; ev=defaultdict(list); out=[]
-        for k,(b,a,af,i,Tb,Ta,ep) in enumerate(tr):
-            for f in af-b:
-                if (f,'+') in s.exo and (a,(f,'+')) not in s.own: ev[f].append(k)
-        for u,ks in ev.items():
-            if len(ks)<2: continue
-            per=[]
-            for k in ks:
-                d={}
-                for m in range(max(s.epstart[k],k-14),k):
-                    for f in tr[m][2]-tr[m][0]: d[f]=m
-                per.append((k,d))
-            cnt=Counter(c for k,d in per for c in d if c!=u); best=None
-            for c,v in cnt.items():
-                if v<max(2,0.6*len(ks)): continue
-                dw=[tr[k][5]-tr[d[c]][5] for k,d in per if c in d]; mean=sum(dw)/len(dw)
-                if mean<=0: continue
-                sd=math.sqrt(sum((x-mean)**2 for x in dw)/len(dw)); cv=sd/mean; rec=(cv,-len(dw),str(c))
-                if best is None or rec<best[0]: best=(rec,c,dw,mean,sd,cv)
-            if not best: continue
-            _,c,dw,mean,sd,cv=best; g=None; usable=[(k,d) for k,d in per if c in d]; gc=Counter(f for k,d in usable for m in range(d[c]+1,k+1) for f in tr[m][0]); gbest=None
-            for gf,v in gc.items():
-                if gf in (c,u) or v<1: continue
-                gd=[sum(tr[m][5]-tr[m][4] for m in range(d[c]+1,k+1) if gf in tr[m][0]) for k,d in usable]
-                if sum(1 for x in gd if x>0)<len(gd): continue
-                gm=sum(gd)/len(gd); gsd=math.sqrt(sum((x-gm)**2 for x in gd)/len(gd)); gcv=gsd/gm; rec=(gcv,str(gf))
-                if gbest is None or rec<gbest[0]: gbest=(rec,gf,gm,gsd,gcv)
-            if gbest and (gbest[4]<0.6*cv or (cv>0.2 and gbest[4]<=0.2)): g,mean,sd,cv=gbest[1],gbest[2],gbest[3],gbest[4]
-            n=len(usable)
-            if not ((n>=2 and cv<=0.2) or (n>=3 and cv<=0.4)): continue
-            adds=dels=None
-            for k in ks:
-                b,a,af=tr[k][0],tr[k][1],tr[k][2]; A=frozenset(f for f in af-b if (f,'+') in s.exo and (a,(f,'+')) not in s.own); D=frozenset(f for f in b-af if (f,'-') in s.exo and (a,(f,'-')) not in s.own); adds=A if adds is None else adds & A; dels=D if dels is None else dels & D
-            if u not in adds: continue
-            out.append({'u':u,'c':c,'g':g,'mean':mean,'sd':sd,'cv':cv,'n':n,'add':adds,'del':dels or FZ})
-        return out
-    @staticmethod
-    def best_split(vals,lab):
-        nN=sum(lab); nP=len(lab)-nN
-        if not nN or not nP: return 0.0,0
-        best=(0.0,0)
-        for th in sorted({v for v,l in zip(vals,lab) if l}):
-            if th<=0: continue
-            tp=sum(1 for v,l in zip(vals,lab) if l and v>=th); tn=sum(1 for v,l in zip(vals,lab) if (not l) and v<th); ba=(tp/nN+tn/nP)/2
-            if ba>best[0]+1e-9: best=(ba,th)
-        return best
-    def find_latents(s):
-        tr=s.tr; n=len(tr); hyps=[]; alts={}; nz=[bool(ad or de) for ad,de in s.effs]; P=set(); N=set()
-        for o in s.ops:
-            if o.con>0: P.update(i-1 for i in o.pidx); N.update(i-1 for i in o.rem if not nz[i-1])
-        P-=N
-        if len(N)>=3 and len(P)>=3:
-            pts=sorted(P|N); lab=[k in N for k in pts]; acts=sorted({tr[k][1] for k in range(n) if nz[k]}); pref={}
-            for a in acts:
-                p=[0]*(n+1)
-                for k in range(n): p[k+1]=p[k]+(1 if (tr[k][1]==a and nz[k]) else 0)
-                pref[a]=p
-            by=defaultdict(list)
-            for k in range(n): by[tr[k][1]].append(k)
-            cands=[]
-            for b,idx in by.items():
-                if sum(1 for k in idx if nz[k])>0.5*len(idx): continue
-                for q in [None]+sorted({f for k in idx for f in tr[k][0] if f[0]=='at'},key=str):
-                    ei=[k for k in idx if q is None or q in tr[k][0]]
-                    if not ei: continue
-                    tab=[]
-                    for k in pts:
-                        j=bisect.bisect_left(ei,k)-1; st0=ei[j]+1 if j>=0 and ei[j]>=s.epstart[k] else s.epstart[k]; tab.append({a:pref[a][k]-pref[a][st0] for a in acts})
-                    S=set(acts); ba,th=s.best_split([sum(r[a] for a in S) for r in tab],lab); cands.append((ba,b,q,tab,th))
-            cands.sort(key=lambda c:-c[0]); final=[]
-            for ba,b,q,tab,th in cands[:4]:
-                S=set(acts)
-                while len(S)>1:
-                    bestg=None
-                    for a in list(S):
-                        S2=S-{a}; ba2,th2=s.best_split([sum(r[x] for x in S2) for r in tab],lab)
-                        if ba2>=ba-1e-9 and (bestg is None or ba2>bestg[0]): bestg=(ba2,th2,a)
-                    if not bestg: break
-                    ba,th=bestg[0],bestg[1]; S.discard(bestg[2])
-                final.append((ba,-len(S),b,q,frozenset(S),th))
-            def _safe_key(item):
-                ba,nlen,b,q,S,th=item; q_key=(0,q) if q is not None else (1,()); return (ba,nlen,b,q_key,S,th)
-            final.sort(key=_safe_key,reverse=True); alts['resource']=[(f[0]*min(1,(len(P)+len(N))/12.0),"restore=%s%s count{%d acts}>=%d"%(L(f[2]),"@"+fs(f[3]) if f[3] else "",-f[1],f[5])) for f in final[:3]]
-            if final and final[0][0]>=0.88 and final[0][5]>0:
-                ba,_,b,q,S,th=final[0]; hyps.append({'kind':'resource','b':b,'q':q,'S':S,'theta':th,'ba':ba,'nP':len(P),'nN':len(N),'score':round(ba*min(1,(len(P)+len(N))/12.0),3)})
-        walts=[]
-        for a in {tr[k][1] for k in range(n) if nz[k]}:
-            ks=[k for k in range(n) if tr[k][1]==a and nz[k]]
-            if len(ks)<4: continue
-            facts={f for k in ks for f in tr[k][0] if f[0]=='has'}
-            for f in facts:
-                if sum(1 for k in ks if f in tr[k][0])<0.9*len(ks): continue
-                Nk=[k for k in ks if f in tr[k][0] and f not in tr[k][2]]
-                if len(Nk)<2 or len(Nk)>0.6*len(ks) or len(ks)-len(Nk)<2: continue
-                rises=[m for m in range(n) if f in tr[m][2]-tr[m][0]]; vals=[]
-                for k in ks:
-                    j=bisect.bisect_left(rises,k)-1; r0=rises[j] if j>=0 and rises[j]>=s.epstart[k] else s.epstart[k]-1; vals.append(bisect.bisect_left(ks,k)-bisect.bisect_right(ks,r0))
-                ba,th=s.best_split(vals,[k in Nk for k in ks])
-                if ba>=0.9 and th>0: sc=round(ba*min(1,len(ks)/8.0),3); walts.append((sc,"%s wears out %s after %d uses"%(L(a),fs(f),th))); hyps.append({'kind':'wear','a':a,'f':f,'theta':th,'ba':ba,'nP':len(ks)-len(Nk),'nN':len(Nk),'score':sc})
-        if walts: alts['wear']=sorted(walts,reverse=True)[:3]
-        hyps.sort(key=lambda h:-h['score']); return hyps,alts
+    def abduce(s): pass   # latent timers/resources are disabled in this world (LATENTS=False)
     def graph(s):
         if s.g is not None and s._gn==len(s.tr): return s.g
         g=KG()
@@ -419,125 +329,196 @@ class Brain:
             for f in o.nopre: g.edge('f:'+fs(f),r,'neg',1.0)
             for f in o.add: g.edge(r,'f:'+fs(f),'add',o.conf)
             for f in o.dele: g.edge(r,'f:'+fs(f),'del',o.conf)
-        for i,t in enumerate(s.timers):
-            r='t:%d'%i; g.node(r,'timer',cv=t['cv']); g.edge('a:wait',r,'perf',1-t['cv']); g.edge('f:'+fs(t['c']),r,'trig',1.0)
-            if t['g']: g.edge('f:'+fs(t['g']),r,'gate',1.0)
-            for f in t['add']: g.edge(r,'f:'+fs(f),'emit',1-t['cv'])
-        for i,h in enumerate(s.hyps):
-            r='h:%d'%i; g.node(r,'latent',kind=h['kind'],score=h['score'])
-            if h['kind']=='resource': g.edge('a:'+L(h['b']),r,'restores',h['score'])
-            else: g.edge(r,'a:'+L(h['a']),'gates',h['score'])
         s.g=g; s._gn=len(s.tr); return g
-    def trace(s,state,actions,topn=8):
-        beam={state:1.0}; hops=[]
-        for a in actions:
-            nb=defaultdict(float)
-            for st,p in beam.items():
-                c=[e for e in s.ent.get(a,[]) if e.src!='timer' and e.pre<=st and not (e.nopre & st)]
-                if not c or a==('wait',): nb[st]+=p; continue
-                pf=min(0.95,max(e.fail for e in c)); tw=sum(max(e.ev,1) for e in c)
-                for e in c: nb[(st-e.dele)|e.add]+=p*(1-pf)*max(e.ev,1)/tw
-                nb[st]+=p*pf
-            beam=dict(sorted(nb.items(),key=lambda x:-x[1])[:topn]); tot=sum(beam.values()); beam={k:v/tot for k,v in beam.items()}; hops.append((a,dict(beam)))
-        return hops
 
-def abskey(st): return frozenset(f for f in st if f[0] not in ('phase','need','sky','price'))
-def cell(st): return frozenset(f for f in st if f[0] in ('expects','complete','has','length'))
+def abskey(st): return frozenset(f for f in st if f[0] in ('last','state','expects'))
+def cell(st): return frozenset(f for f in st if f[0] in CORE_PRED)
+
+# ---------------- NEW in v3.1: numeric state space + fuzzy search engine ----------------
+BASE=28; MAXW=12
+def code_map(reverse=True):
+    m={c:(26-i if reverse else i+1) for i,c in enumerate(ALPHABET)}; m[' ']=27; return m
+def enc(word,cmap,M=0):
+    v=0
+    for ch in word: v=v*BASE+cmap[ch]
+    return v*BASE**(M-len(word)) if M else v
+def dec(v,cmap):
+    inv={n:c for c,n in cmap.items()}; out=[]
+    while v: v,d=divmod(v,BASE); out.append(inv.get(d,'?'))
+    return "".join(reversed(out))
+
+class Search:
+    """Words live on a number line (base 28, A=26..Z=1, space=27). Prefix = interval.
+       Fuzzy distance uses what the ESS learned: letter classes and sound aliases."""
+    def __init__(s,words,vowels=(),reverse=True,aliases=None):
+        s.cmap=code_map(reverse); s.reverse=reverse; s.words=sorted(words); s.key={w:enc(w,s.cmap,MAXW) for w in s.words}
+        s.sorted=sorted((k,w) for w,k in s.key.items()); s.keys=[k for k,_ in s.sorted]
+        s.cls={c:0 for c in vowels}; s.nclass=1 if vowels else 0; s.alias=dict(aliases or {}); s.ccost=0.6
+    def prefix(s,p):
+        lo=enc(p,s.cmap,MAXW); hi=lo+BASE**(MAXW-len(p))-1
+        i=bisect.bisect_left(s.keys,lo); j=bisect.bisect_right(s.keys,hi); return lo,hi,[w for _,w in s.sorted[i:j]]
+    def pattern(s,w): return "".join(chr(65+s.cls[c]) if c in s.cls else c for c in w)
+    def dist(s,q,w,use_cls=True,use_alias=True):
+        n,m=len(q),len(w); D=[[0.0]*(m+1) for _ in range(n+1)]
+        for i in range(1,n+1): D[i][0]=float(i)
+        for j in range(1,m+1): D[0][j]=float(j)
+        for i in range(1,n+1):
+            for j in range(1,m+1):
+                if q[i-1]==w[j-1]: sub=0.0
+                elif use_cls and q[i-1] in s.cls and w[j-1] in s.cls and s.cls[q[i-1]]==s.cls[w[j-1]]: sub=s.ccost
+                else: sub=1.0
+                best=min(D[i-1][j]+1.0,D[i][j-1]+1.0,D[i-1][j-1]+sub)
+                if i>1 and j>1 and q[i-1]==w[j-2] and q[i-2]==w[j-1]: best=min(best,D[i-2][j-2]+0.6)   # swapped neighbours
+                if use_alias:
+                    for a,b in s.alias.items():                         # multi-letter sound unit <-> other spelling
+                        for x,y in ((a,b),(b,a)):
+                            if i>=len(x) and j>=len(y) and q[i-len(x):i]==x and w[j-len(y):j]==y: best=min(best,D[i-len(x)][j-len(y)]+0.15)
+                D[i][j]=best
+        return D[n][m]
+    def find(s,q,k=5,use_cls=True,use_alias=True):
+        sc=[(s.dist(q,w,use_cls,use_alias),abs(len(q)-len(w)),w) for w in s.words]; sc.sort(); return sc[:k]
+
+def misspell(w,kind,rng):
+    v="aeiou"
+    if kind=="vowel":
+        idx=[i for i,c in enumerate(w) if c in v]
+        if not idx: return None
+        i=rng.choice(idx); n=rng.choice([x for x in v if x!=w[i]]); return w[:i]+n+w[i+1:]
+    if kind=="drop":
+        if len(w)<4: return None
+        i=rng.randrange(1,len(w)-1); return w[:i]+w[i+1:]
+    if kind=="double":
+        i=rng.randrange(len(w)); return w[:i]+w[i]+w[i:]
+    if kind=="swap":
+        if len(w)<4: return None
+        i=rng.randrange(1,len(w)-2); return w[:i]+w[i+1]+w[i]+w[i+2:]
+    if kind=="ph->f":
+        return w.replace("ph","f") if "ph" in w else None
+
+def sukhotin(words):
+    """Sukhotin's algorithm: unsupervised vowel/consonant split from letter adjacency counts only."""
+    M=defaultdict(int); letters=set()
+    for w in words:
+        for a,b in zip(w,w[1:]):
+            if a!=b: M[(a,b)]+=1; M[(b,a)]+=1
+        letters|=set(w)
+    sums={c:sum(M[(c,d)] for d in letters) for c in letters}; vowels=[]; rest=set(letters)
+    while rest:
+        c=max(rest,key=lambda x:(sums[x],x))
+        if sums[c]<=0: break
+        vowels.append(c); rest.discard(c)
+        for d in rest: sums[d]-=2*M[(d,c)]
+    return sorted(vowels)
+
+def sukhotin_pairs(ok):
+    """Same algorithm, but fed only the ESS's learned legal letter pairs (no dictionary access)."""
+    M=defaultdict(int); letters=set()
+    for p,cs in ok.items():
+        for c in cs:
+            if p!='^' and p!=c: M[(p,c)]+=1; M[(c,p)]+=1
+            letters.add(c)
+            if p!='^': letters.add(p)
+    sums={c:sum(M[(c,d)] for d in letters) for c in letters}; vowels=[]; rest=set(letters)
+    while rest:
+        c=max(rest,key=lambda x:(sums[x],x))
+        if sums[c]<=0: break
+        vowels.append(c); rest.discard(c)
+        for d in rest: sums[d]-=2*M[(d,c)]
+    return sorted(vowels)
 
 class App:
-    def __init__(s,seed=None):
-        s.w=SimA(seed); s.b=Brain(); s.rng=random.Random(seed); s.T=0; s.ep=1; s.vis=Counter(); s.stat=Counter(); s.astat=Counter(); s.gen=[]; s.dreamer=Dreamer(s.b); s.dream_stat=Counter(); s.dream_log=[]; s.pending_dream=None; s.cover=Counter(); s.archive={}; s.path=[]; s.replay=[]; s.chunk=0; s.archive[cell(s.w.observe())]={'path':[],'n':0}
+    def __init__(s,seed=None,held=()):
+        s.seed=seed; s.alias={}; s.full=set(WORDS); s.held=set(held); s.rng=random.Random(seed); s.fresh()
+    def fresh(s):
+        s.w=SimA(s.full-s.held,s.seed); s.b=Brain(); s.T=0; s.ep=1; s.vis=Counter(); s.nullc=Counter(); s.stat=Counter(); s.astat=Counter(); s.gen=[]
+        s.dreamer=Dreamer(s.b); s.dream_stat=Counter(); s.dream_log=[]; s.pending_dream=None; s.cover=Counter(); s.archive={}; s.path=[]; s.replay=[]; s.chunk=0
+        s.archive[cell(s.w.observe())]={'path':[],'n':0}
     def new_episode(s): s.w.reset(); s.ep+=1; s.b.cur_ep+=1; s.path=[]
+    def sync(s): s.b.rebuild(True)
     def act(s,a,mode):
         pending=s.pending_dream if s.pending_dream and s.pending_dream.get('action')==a else None; s.pending_dream=None
         b=s.w.observe(); e=s.b.predict(b,a); outs=s.dreamer.outcomes(b,a); t0=s.w.t; af=s.w.apply(a); dt=max(1,s.w.t-t0)
         ad,de=s.b.eff(b,a,af); pa,pd=(e.add,e.dele) if e else (FZ,FZ); ok=pa==ad and pd==de; chg=bool(ad or de); src=e.src if e else 'none'
         actual=Dreamer.core(af); covered=(actual in outs) or (not outs and actual==Dreamer.core(b)); s.cover['in' if covered else 'out']+=1; dream_ok=None
         if pending:
-            dream_ok=Dreamer.core(af)==Dreamer.core(pending['first_state']); s.dream_stat[('first_step',dream_ok)]+=1; s.dream_log.append({'t':len(s.b.tr)+1,'action':a,'ok':dream_ok,'prob':pending['prob'],'score':pending['score'],'actions':pending['actions'],'first_state':pending['first_state'],'terminal_state':pending['state'],'provenance':pending['provenance']}); del s.dream_log[:-32]
+            dream_ok=Dreamer.core(af)==Dreamer.core(pending['first_state']); s.dream_stat[('first_step',dream_ok)]+=1; s.dream_log.append({'t':len(s.b.tr)+1,'action':a,'ok':dream_ok,'prob':pending['prob'],'actions':pending['actions']}); del s.dream_log[:-32]
         t=len(s.b.tr)+1
         if a!=('wait',): s.stat[(src,ok,chg)]+=1; s.astat[(a,ok)]+=1
         if src in ('schema','abduced'): s.gen.append((t,a,e.tag,ok,src)); del s.gen[:-64]
+        if not chg: s.nullc[(abskey(b),a)]+=1
         s.vis[(abskey(b),a)]+=1; s.b.add(b,a,af,s.T,s.T+dt); s.T+=dt
         if af!=b: s.path.append(a)
         c=cell(af)
         if c not in s.archive: s.archive[c]={'path':list(s.path),'n':0}
-        clk=((af-b)-ad)|((b-af)-de); res=C_GREEN+"ok"+C_RESET if ok and chg else (C_GREEN+"--"+C_RESET if ok else C_RED+"MISS"+C_RESET)
+        res=C_GREEN+"ok"+C_RESET if ok and chg else (C_GREEN+"--"+C_RESET if ok else C_RED+"MISS"+C_RESET)
         if src=='none' and chg: res=C_YELLOW+"NEW"+C_RESET
-        d=" ".join([C_GREEN+"+"+fs(f)+C_RESET for f in sorted(ad)]+[C_RED+"-"+fs(f)+C_RESET for f in sorted(de)]); line="%4d %-6s %-15s %-7s %-4s %s"%(t,mode,L(a),src,res,d)
-        if clk: line+="  ~"+C_MAGENTA+" ".join(fs(f) for f in sorted(clk))+C_RESET
+        d=" ".join([C_GREEN+"+"+fs(f)+C_RESET for f in sorted(ad)]+[C_RED+"-"+fs(f)+C_RESET for f in sorted(de)]); line="%4d %-6s %-8s %-7s %-4s %s"%(t,mode,L(a),src,res,d)
         if dream_ok is not None: dc=C_GREEN if dream_ok else C_RED; line+="  dream="+dc+("PASS" if dream_ok else "MISS")+C_RESET
         return line
     def explore(s,goal=None):
-        st=s.w.observe(); b=s.b; best,ba=-9,None; dream=s.dreamer.recommend(st,goal); s.pending_dream=None; toks={x for f in st for x in f[1:]}; gt=fs(goal) if goal else ''; g=b.graph(); gid='f:'+fs(goal) if goal else None; rel=g.relevance(gid) if gid and gid in g.kind else {}; nulls=0
-        for m in range(max(0,len(b.tr)-6),len(b.tr)):
-            if b.tr[m][6]==b.cur_ep and not b.nzs(m) and b.tr[m][1]!=('wait',): nulls+=1
-        silent={a for a in ACTIONS if not any(o.a==a for o in b.ops) and a!=('wait',)}
+        st=s.w.observe(); b=s.b; best,ba=-1e9,None; dream=s.dreamer.recommend(st,goal); s.pending_dream=None
+        g=b.graph(); gid='f:'+fs(goal) if goal else None; rel=g.relevance(gid) if gid and gid in g.kind else {}; dead=('state','dead') in st
         for a in ACTIONS:
             e=b.predict(st,a); n=b.nsamp[a]; sc=s.rng.random()*0.6+(2.0 if n==0 else 1.0 if n<3 else 0)
-            # Fix 1: Repetition Penalty (Break Dark Room)
             sc-=2.0*s.vis[(abskey(st),a)]
-            
-            if len(a)==2 and any(a[1] in t for t in toks): sc+=0.7
+            sc-=1.5*min(4,s.nullc[(abskey(st),a)])          # negative cache: stop repeating no-ops
             if e: sc+=1.5*len([f for f in e.add if f not in b.seen])+0.6
-            if a==('wait',): sc+=2.5 if n<3+len(b.tr)//40 else -0.7
-            if nulls>=4 and a in silent: sc+=2.0
-            if gt and len(a)==2 and a[1] in gt: sc+=1.2
+            if a==('wait',): sc-=3.0                          # nothing changes on its own in a spelling world
+            if dead: sc+= 10.0 if a==('clear',) else -6.0     # dead strings: only clear helps
+            elif ('has8','length','seq') in st and a==('clear',): sc+=2.0
             sc+=1.8*rel.get('a:'+L(a),0)
-            
-            # Fix 2: Clear Boost when sequence is too long
-            if ('has16','length','seq') in st and a==('clear',): sc+=10.0
-            
-            # Fix 3: Dream Logic (Don't blindly follow failures)
             if dream and a==dream['action']:
-                # Check if the predicted action actually adds new facts or completes a goal
-                if len(e.add if e else []) > 0 or (goal and goal in dream['state']):
-                    sc+=2.2+max(0.0,min(1.5,0.25*dream['score']))
-                else:
-                    # If the dream predicts a failure or null step, penalize it
-                    sc-=5.0
-            
+                if len(e.add if e else [])>0 or (goal and goal in dream['state']): sc+=2.2+max(0.0,min(1.5,0.25*dream['score']))
+                else: sc-=5.0
             if sc>best: best,ba=sc,a
         if dream and ba==dream['action']: s.pending_dream=dream
         return ba
     def xstep(s,goal=None):
         if s.replay: s.pending_dream=None; return s.act(s.replay.pop(0),'REPLAY')
+        if s.w.dead: s.chunk=0                                  # a dead string teaches nothing more: restart from the archive
         if s.chunk>0: s.chunk-=1; a=s.explore(goal); return s.act(a,'DREAM' if s.pending_dream else 'EXPLR')
-        cells=list(s.archive.items()); wts=[1.0/(1+v['n'])*(1+0.15*len(k)) for k,v in cells]; k,v=s.rng.choices(cells,wts)[0]; v['n']+=1
+        cells=[(k,v) for k,v in s.archive.items() if ('state','dead') not in k]
+        def untried(k): return sum(1 for a in ACTIONS if len(a)==2 and s.vis[(abskey(k),a)]==0)
+        wts=[(0.2+untried(k))/(1+v['n']) for k,v in cells]; k,v=s.rng.choices(cells,wts)[0]; v['n']+=1
         if v['path'] or s.w.t>0: s.new_episode(); s.replay=list(v['path'])
-        s.chunk=5+s.rng.randint(0,6); return s.xstep(goal)
+        s.chunk=3+s.rng.randint(0,4); return s.xstep(goal)
     def resolve(s,txt):
-        txt=txt.replace(" ",""); cands=set(s.b.seen)|set(GOALS)
+        txt=txt.replace(" ","").lower()
+        if '_' in txt and '(' not in txt: txt=txt.replace('_','(',1)+')'
+        if txt in ('word','complete(word)'): return ('complete','word')
+        cands=set(s.b.seen)|set(GOALS)
         for f in cands:
             if fs(f)==txt: return f
-        m=[f for f in cands if txt in fs(f)]; return sorted(m,key=lambda f:(f[0] not in ('expects','complete','has','length'),len(fs(f))))[0] if m else None
+        m=[f for f in cands if txt in fs(f)]; return sorted(m,key=lambda f:(f[0] not in CORE_PRED,len(fs(f))))[0] if m else None
     def go(s,goal,maxn=80,quiet=False):
         for i in range(maxn):
             st=s.w.observe()
-            if goal in st: pr(C_GREEN+C_BOLD+"*** GOAL %s reached (world t=%d, brain steps %d)"%(fs(goal),s.w.t,len(s.b.tr))+C_RESET); return True
+            if goal in st: pr(C_GREEN+C_BOLD+"*** GOAL %s reached: %s (world t=%d, brain steps %d)"%(fs(goal),"".join(s.w.seq),s.w.t,len(s.b.tr))+C_RESET); return True
             p=s.b.plan(goal,st) if goal in s.b.adders else None
-            if p: a=p[0].a; mode='PLAN'
+            if p: line=s.act(p[0].a,'PLAN')
             else: line=s.xstep(goal)
-            if p: line=s.act(a,mode)
             if not quiet: pr(line)
         pr(C_RED+"--- goal %s not reached in %d steps"%(fs(goal),maxn)+C_RESET); return False
+    def run(s,n):
+        t0=time.time(); big=n>100
+        for i in range(n):
+            line=s.xstep()
+            if big:
+                if (i+1)%100==0: pr("  ...%d/%d steps  rules %d  (%.1fs)"%(i+1,n,len(s.b.ops),time.time()-t0))
+            elif any(k in line for k in ("NEW","MISS")) or len(s.b.tr)%20==0: pr(line)
+        s.sync()
     def obs_text(s):
-        st=s.w.observe(); inv={}
-        for f in st:
-            if f[0] in FACT_RUNG: inv[f[2]]=max(inv.get(f[2],0),FACT_RUNG[f[0]])
-        o=[C_BOLD+"inv: "+C_RESET+(" ".join("%s>=%d"%kv for kv in sorted(inv.items())) or "-")]; o.append(C_BOLD+"world: "+C_RESET+" ".join(fs(f) for f in sorted(st) if f[0] in ('expects','complete','has','length'))); return "\n".join(wr(x," ") for x in o)
+        st=s.w.observe(); o=[C_BOLD+"seq: "+C_RESET+("".join(s.w.seq) or "-")+("   [dead]" if s.w.dead else "")]
+        o.append(C_BOLD+"world: "+C_RESET+" ".join(fs(f) for f in sorted(st) if f[0] in CORE_PRED)); return "\n".join(wr(x," ") for x in o)
     def acc(s):
         tot=sum(s.stat.values()); good=sum(v for (a,ok,c),v in s.stat.items() if ok); ch=sum(v for (a,ok,c),v in s.stat.items() if c); chg=sum(v for (a,ok,c),v in s.stat.items() if ok and c); return (("%d%%"%(100*good/tot)) if tot else "-"),(("%d%%"%(100*chg/ch)) if ch else "-")
     def dash(s):
-        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-L v2.0  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET); pr("rules %d | schemas %d | timers %d | latent hyps %d | cells %d"%(len(b.ops),len(b.schemas),len(b.timers),len(b.hyps),len(s.archive))); dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]; pr("dream first-step tests %d | validated %d | missed %d"%(dp+dm,dp,dm)); ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
-    def show_hyp(s):
-        rule(); pr(C_CYAN+C_BOLD+"LATENT HYPOTHESES (SimB inspection)"+C_RESET)
-        if not s.b.hyps: pr("  none")
-        else:
-            for i,h in enumerate(s.b.hyps,1):
-                if h.get('kind')=='resource': pr("  #%d resource score=%.3f restore=%s trigger=%s theta=%s"%(i,h.get('score',0),L(h.get('b',())),fs(h['q']) if h.get('q') else '-',h.get('theta','-')))
-                elif h.get('kind')=='wear': pr("  #%d wear score=%.3f action=%s feature=%s theta=%s"%(i,h.get('score',0),L(h.get('a',())),fs(h.get('f',())),h.get('theta','-')))
-        rule()
+        a1,a2=s.acc(); b=s.b; rule("="); pr(C_CYAN+C_BOLD+"IAPFE-L v3.1  world t=%d  episode %d  brain steps %d"%(s.w.t,s.ep,len(b.tr))+C_RESET)
+        pr("rules %d | schemas %d | cells %d | held-out %s"%(len(b.ops),len(b.schemas),len(s.archive),",".join(sorted(s.held)) or "none"))
+        dp=s.dream_stat[('first_step',True)]; dm=s.dream_stat[('first_step',False)]
+        pr("dream tests %d | validated %d | missed %d | precision %s"%(dp+dm,dp,dm,("%d%%"%(100*dp/(dp+dm))) if dp+dm else "-"))
+        pr("dreams generated %d | tested %d | tested/generated %.5f"%(s.dreamer.generated,dp+dm,(dp+dm)/max(1,s.dreamer.generated)))
+        ci,co=s.cover['in'],s.cover['out']; pr("accuracy: all %s | on-change %s | facts seen %d | model coverage %s"%(a1,a2,len(b.seen),("%d%%"%(100*ci/(ci+co))) if ci+co else "-")); pr(s.obs_text()); rule("=")
     def show_ops(s,flt=""):
         rule(); pr(C_CYAN+C_BOLD+"LEARNED OPERATORS"+C_RESET); n=0
         for o in s.b.ops:
@@ -545,66 +526,134 @@ class App:
             n+=1; pr(wr("%s ev=%d conf=%.2f if %s  +%s  -%s"%(L(o.a),o.ev,o.conf,fset(o.core or o.pre),fset(o.add),fset(o.dele))," "))
         if not n: pr("  none")
         rule()
-    def show_ess(s):
-        b=s.b; rule(); pr(C_CYAN+C_BOLD+"STATE SPACE: universal vs effective"+C_RESET); uss=10**8; stored=max(1,len(b.ops)+len(b.schemas)+len(b.timers)); pr("|USS| = %.3e (log10 %.1f) | hidden combos 192"%(uss,math.log10(uss))); pr("stored %d compression %.1fx"%(stored,uss/stored))
-        pr("latent hyps %d"%len(b.hyps)); rule()
-    def show_mers(s):
-        rule(); pr(C_CYAN+C_BOLD+"MERSENNE LADDER"+C_RESET); pr("rungs %s masks %s"%(" ".join(str(r) for r in RUNGS)," ".join(bin((1<<k)-1)[2:] for k in range(1,len(RUNGS)+1))))
-        inv={}
-        for f in s.w.observe():
-            if f[0] in FACT_RUNG:
-                item = f[2]
-                inv[item] = max(inv.get(item,0), FACT_RUNG[f[0]])
-        for k in ('seq',):
-            n=inv.get(k,0); Lv=level(n); m=mersenne(n); pr("%-8s %4d L=%d mask=%s"%(k,n,Lv,bin(m)[2:].zfill(len(RUNGS))))
-        rule()
     def show_schemas(s):
         rule(); pr(C_CYAN+C_BOLD+"LIFTED SCHEMAS"+C_RESET)
         for sc in s.b.schemas: pr(C_YELLOW+"%s ev=%d conf=%.2f members: %s"%(sc.name(),sc.ev,sc.conf,", ".join(sorted(sc.members)))+C_RESET); pr(wr("IF "+fset(sc.pre)+"  +"+fset(sc.add)+"  -"+fset(sc.dele)))
         if not s.b.schemas: pr("  none yet")
         rule()
+    def show_cls(s):
+        cl,ok,ctx=s.b.classes(); rule(); pr(C_CYAN+C_BOLD+"LETTER CLASSES (distributional equivalence)"+C_RESET)
+        pairs=sum(len(v) for v in ok.values()); pr("learned legal bigrams: %d of %d possible"%(pairs,27*26))
+        for i,g in enumerate(cl,1): pr(C_YELLOW+"  class %s: %s"%(chr(64+i)," ".join(g))+C_RESET); pr("     (each follows ~%d different letters)"%(sum(len(ctx[c]) for c in g)//len(g)))
+        if not cl: pr("  none yet - run more steps (x 1000)")
+        else: pr("  rules about %d letters collapse into %d classes"%(sum(len(g) for g in cl),len(cl)))
+        rule()
+    def strings(s,ok,maxlen):
+        cnt={c:1 for c in ok.get('^',())}; tot=[]; run=sum(cnt.values()); tot.append(run)
+        for _ in range(maxlen-1):
+            nxt=Counter()
+            for c,v in cnt.items():
+                for d in ok.get(c,()): nxt[d]+=v
+            cnt=nxt; run+=sum(cnt.values()); tot.append(sum(cnt.values()))
+        return tot
+    def show_ess(s):
+        b=s.b; ok,_=b.legal_table(); cl,_,_=b.classes(); rule(); pr(C_CYAN+C_BOLD+"STATE SPACE: universal vs effective (real counts)"+C_RESET)
+        maxl=max(len(w) for w in WORDS); Lh=6; uss=sum(26**k for k in range(1,Lh+1)); true_words=len(s.full-s.held)
+        pr("USS: 26 letters, strings up to length %d = %.3e"%(Lh,uss)); pr("USS dictionary (true words in SimA): %d"%true_words)
+        pairs=sum(len(v) for v in ok.values()); stored=max(1,pairs+len(cl))
+        ess=s.strings(ok,Lh); ess_tot=sum(ess)
+        pr("raw ESS operators: %d (+%d schemas) - includes length/word bookkeeping variants"%(len(b.ops),len(b.schemas)))
+        pr("distilled ESS: %d legal-letter-pair rules + %d letter classes = %d items"%(pairs,len(cl),stored))
+        pr("ESS imaginable strings up to length %d: %d"%(Lh,ess_tot))
+        pr("   USS / ESS = %.1fx smaller search space"%(uss/max(1,ess_tot)))
+        nodes=len({w[:i] for w in (s.full-s.held) for i in range(1,len(w)+1)})
+        pr("dictionary trie nodes %d vs distilled ESS %d -> structure compression %.1fx"%(nodes,stored,nodes/stored))
+        pr("the %d-word dictionary also generates strings it never contains: possible != actual"%true_words)
+        br=sum(len(v) for v in ok.values())/max(1,len(ok)); pr("avg legal branching factor b=%.1f (not 26) -> depth-8 dream pool ~ %.2e vs 26^8 = %.2e"%(br,br**8,26.0**8))
+        rule()
+    def probe(s,word):
+        word=word.lower()
+        if not word.isalpha(): pr(C_RED+"letters only"+C_RESET); return
+        full=SimA(s.full); st=full.observe(); b=s.b; ok,bad=b.legal_table(); cl,_,ctx=b.classes(); clof={c:g for g in cl for c in g}
+        rule(); pr(C_CYAN+C_BOLD+"PROBE '%s'  (ESS imagines, SimA decides)"%word+C_RESET); pred_dead=False; p='^'; unknown=0
+        for ch in word:
+            a=('add',ch)
+            if ch in bad.get(p,()): v,how="ILLEGAL","rule"
+            elif ch in ok.get(p,()): v,how="legal","rule"
+            else:
+                g=clof.get(ch,[]); hit=any(y in ok.get(p,()) for y in g if y!=ch)
+                v,how=("legal?" if hit else "unknown"),("class guess" if hit else "no rule"); unknown+=1
+            truth=full.apply(a); tdead=('state','dead') in truth
+            col=C_RED if v=="ILLEGAL" else (C_GREEN if v.startswith("legal") else C_YELLOW)
+            pr("  %s after %-2s ESS: %s%-8s%s (%s)   SimA: %s"%(ch,p if p!='^' else 'start',col,v,C_RESET,how,"dead" if tdead else "alive"))
+            if v=="ILLEGAL": pred_dead=True
+            p=ch; st=truth
+            if tdead: break
+        isw=word in s.full; intr=word in (s.full-s.held)
+        sound="structure-legal" if not pred_dead and not full.dead else "structure-illegal"
+        pr("  verdict: %s | %s | %s"%(sound,"REAL WORD" if isw else "not in dictionary",("seen in training" if intr else "HELD OUT from training") if isw else "possible-word only" if not full.dead else "impossible"))
+        rule()
+
+    # ---------- v3.1: number line + fuzzy search ----------
+    def vowels(s):
+        ok,_=s.b.legal_table(); return sukhotin_pairs(ok) if ok else []
+    def engine(s,reverse=True):
+        s.sync(); return Search(s.full,s.vowels(),reverse,s.alias)
+    def show_num(s,word):
+        e=s.engine(); w=word.lower(); cm=e.cmap
+        if any(c not in cm for c in w): pr(C_RED+"letters and space only"+C_RESET); return
+        v=enc(w,cm); pr("%s -> base-%d number %d  (decodes back to '%s')  [%s]"%(w,BASE,v,dec(v,cm),"A=26..Z=1, space=27" if e.reverse else "A=1..Z=26"))
+    def show_pre(s,p):
+        e=s.engine(); lo,hi,ws=e.prefix(p.lower()); pr("prefix '%s' = number interval [%d .. %d]"%(p,lo,hi)); pr(wr("%d words: %s"%(len(ws),", ".join(ws[:20]))," "))
+    def show_find(s,q):
+        e=s.engine(); q=q.lower(); rule(); pr(C_CYAN+C_BOLD+"FUZZY FIND '%s'"%q+C_RESET+"  vowels learned: %s  aliases: %s"%("".join(e.vowels_) if hasattr(e,'vowels_') else "".join(sorted(e.cls)),", ".join("%s~%s"%kv for kv in e.alias.items()) or "none"))
+        for d,_,w in e.find(q,5): pr("  %-12s dist %.2f  similarity %3d%%  pattern %s  code %d"%(w,d,max(0,100*(1-d/max(len(q),len(w)))),e.pattern(w),e.key[w]))
+        rule()
+    def fuzz(s,seed=2):
+        e=s.engine(); rng=random.Random(seed); kinds=("vowel","drop","double","swap","ph->f"); rule(); pr(C_CYAN+C_BOLD+"FUZZ TEST: misspell every word, does the right word come back first?"+C_RESET)
+        pr("vowels the ESS discovered (Sukhotin on learned pairs): %s"%(" ".join(s.vowels()) or "none yet - run x 3000 first")); tot=Counter(); okc=Counter()
+        e2=Search(s.full,s.vowels(),True,dict(s.alias) or {}); e3=Search(s.full,s.vowels(),True,{"ph":"f"})
+        pr("%-8s %5s %8s %8s %8s"%("error","n","plain","+vowels","+alias(ph~f)"))
+        for k in kinds:
+            n=a=b=c=0
+            for w in sorted(s.full):
+                q=misspell(w,k,rng)
+                if not q or q in s.full: continue
+                n+=1; a+=e.find(q,1,False,False)[0][2]==w; b+=e.find(q,1,True,False)[0][2]==w; c+=e3.find(q,1,True,True)[0][2]==w
+            if n: pr("%-8s %5d %7d%% %7d%% %7d%%"%(k,n,100*a//n,100*b//n,100*c//n))
+        pr("(alias column assumes you taught ph~f; plain = ordinary edit distance baseline)"); rule()
+    def hold(s,words):
+        s.held={w.lower() for w in words if w.lower() in s.full}; s.fresh(); pr(C_YELLOW+"brain wiped. held-out words: %s. now run: x 3000, then probe them."%(", ".join(sorted(s.held)) or "none")+C_RESET)
     def show_api(s):
-        rule(); pr(C_CYAN+C_BOLD+"API CONTRACT (one-way)"+C_RESET); pr("  SimB -> SimA : apply(action) only"); pr("  SimA -> SimB : observe() only (frozenset of facts)"); pr("  SimB NEVER reads SimA internals"); rule()
+        rule(); pr(C_CYAN+C_BOLD+"API CONTRACT (one-way)"+C_RESET); pr("  SimB -> SimA : apply(action) only"); pr("  SimA -> SimB : observe() only (frozenset of facts)"); pr("  SimB NEVER reads SimA internals (probe uses a separate SimA as the judge)"); rule()
     def save(s):
         try:
-            with open(SAVE, "w") as f:
-                json.dump({'version':2, 'ep':s.b.cur_ep,'T':s.T,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]}, f)
+            with open(SAVE,"w") as f: json.dump({'version':3,'alias':s.alias,'ep':s.b.cur_ep,'T':s.T,'held':sorted(s.held),'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.b.tr]},f)
             return True
         except Exception: return False
     def load(s):
         try:
-            with open(SAVE, "r") as f:
-                d=json.load(f)
-            if d.get('version') != 2: return 0
+            with open(SAVE,"r") as f: d=json.load(f)
+            if d.get('version')!=3: return 0
+            s.held=set(d.get('held',[])); s.alias=dict(d.get('alias',{})); s.fresh()
             s.b.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.b.cur_ep=d['ep']+1; s.T=d['T']; s.b.rebuild(True); s.new_episode(); return len(s.b.tr)
         except Exception: return 0
 
-HELP=f"""{C_BOLD}IAPFE-L v2.0 Commands{C_RESET}
+HELP=f"""{C_BOLD}IAPFE-L v3.1 Commands{C_RESET}
  {C_CYAN}<enter>{C_RESET} one curious step  {C_CYAN}x N{C_RESET} N steps  {C_CYAN}go GOAL [N]{C_RESET} autopilot
- {C_CYAN}plan GOAL{C_RESET} dream  {C_CYAN}do VERB OBJ{C_RESET} manual
- {C_CYAN}dash|ops|sch|hyp|api|mers{C_RESET} views
- {C_CYAN}ess{C_RESET} state space  {C_CYAN}ep{C_RESET} new episode  {C_CYAN}wipe save load demo quit
-goals: complete_math complete_equation complete_sentence"""
+ {C_CYAN}plan GOAL{C_RESET} dream  {C_CYAN}do add LETTER|clear{C_RESET} manual
+ {C_CYAN}probe WORD{C_RESET} ESS vs dictionary  {C_CYAN}hold W1 W2{C_RESET} held-out test
+ {C_CYAN}num WORD{C_RESET} base-28 number  {C_CYAN}pre PREFIX{C_RESET} number interval\n {C_CYAN}find WORD{C_RESET} fuzzy search  {C_CYAN}teach ph f{C_RESET} sound alias  {C_CYAN}fuzz{C_RESET} accuracy test\n {C_CYAN}cls{C_RESET} letter classes  {C_CYAN}dash|ops|sch|api{C_RESET} views
+ {C_CYAN}ess{C_RESET} real USS/ESS math  {C_CYAN}ep{C_RESET} new episode  {C_CYAN}wipe save load demo quit{C_RESET}
+goal: complete_word"""
 
 def parse_action(app,parts):
     if not parts: return None
     verb=parts[0].lower(); obj=parts[1].lower() if len(parts)>1 else None
-    if verb == 'add' and obj: return ('add', obj)
-    if verb == 'clear': return ('clear',)
+    if verb=='add' and obj in ALPHABET: return ('add',obj)
+    if verb=='clear': return ('clear',)
     return None
 
-def demo(app,n=900):
-    pr(C_MAGENTA+C_BOLD+"DEMO: explore %d steps, then goals"%n+C_RESET)
-    for _ in range(n):
-        line=app.xstep()
-        if "NEW" in line and len(app.b.tr)%3==0: pr(line)
-    app.dash(); app.show_schemas()
-    app.show_ess()
+def demo(app,n=1500):
+    pr(C_MAGENTA+C_BOLD+"DEMO: explore %d steps"%n+C_RESET); app.run(n); app.dash(); app.show_cls(); app.show_ess()
+    for w in ("phone","photo","lurnd","bnick"): app.probe(w)
+    app.alias['ph']='f'; app.fuzz(); app.show_find('fone'); app.show_find('lurnd')
 
 def main():
-    app=App(seed=None)
+    held=[a[5:] for a in sys.argv if a.startswith("hold=")]; held=held[0].split(",") if held else []
+    app=App(seed=None,held=held)
     if "demo" in sys.argv: demo(app); return
-    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-L v2.0 - one-way API + language world"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
+    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-L v3.1 - real dictionary + learned structure"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
     while True:
         try: raw=input(f"{C_CYAN}iapfe>{C_RESET} ").strip()
         except (EOFError,KeyboardInterrupt): break
@@ -612,29 +661,37 @@ def main():
         try:
             if c in ("q","quit"): break
             elif c=="s": pr(app.xstep())
-            elif c=="x":
-                for _ in range(int(p[1]) if len(p)>1 else 10):
-                    line=app.xstep()
-                    if any(k in line for k in ("NEW","MISS","abduced")) or len(app.b.tr)%20==0: pr(line)
+            elif c=="x": app.run(int(p[1]) if len(p)>1 else 10)
             elif c=="go":
                 if len(p)<2: pr(C_RED+"usage: go GOAL [N]"+C_RESET); continue
                 f=app.resolve(p[1]); app.go(f,int(p[2]) if len(p)>2 else 80) if f else pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="plan":
+                f=app.resolve(p[1]) if len(p)>1 else GOALS[0]; d=app.dreamer.recommend(app.w.observe(),f)
+                pr("dream: "+(" ".join(L(a)+";" for a in d['actions'])+"  prob %.3f  (%d dreams generated)"%(d['prob'],d['expanded']) if d else "nothing to imagine yet"))
             elif c=="do": a=parse_action(app,p[1:]); pr(app.act(a,'MAN')) if a else pr(C_RED+"Could not parse action."+C_RESET)
-            elif c=="dash": app.dash()
-            elif c=="ops": app.show_ops(p[1] if len(p)>1 else "")
-            elif c in ("sch","gen"): app.show_schemas()
-            elif c=="hyp": app.show_hyp()
-            elif c=="ess": app.show_ess()
-            elif c in ("mers","mersenne"): app.show_mers()
+            elif c=="probe":
+                for w in p[1:]: app.sync(); app.probe(w)
+            elif c=="hold": app.hold(p[1:])
+            elif c=="num":
+                for w in p[1:]: app.show_num(w)
+            elif c=="pre" and len(p)>1: app.show_pre(p[1])
+            elif c in ("find","f") and len(p)>1: app.show_find(" ".join(p[1:]))
+            elif c=="teach" and len(p)>2: app.alias[p[1].lower()]=p[2].lower(); pr("taught: '%s' sounds like '%s'"%(p[1],p[2]))
+            elif c=="fuzz": app.fuzz()
+            elif c in ("cls","classes"): app.sync(); app.show_cls()
+            elif c=="dash": app.sync(); app.dash()
+            elif c=="ops": app.sync(); app.show_ops(p[1] if len(p)>1 else "")
+            elif c in ("sch","gen"): app.sync(); app.show_schemas()
+            elif c=="ess": app.sync(); app.show_ess()
             elif c=="api": app.show_api()
             elif c=="ep": app.new_episode(); pr("new episode, brain kept")
-            elif c=="wipe": app.b=Brain(); app.dreamer=Dreamer(app.b); app.pending_dream=None; app.dream_stat.clear(); app.dream_log=[]; app.cover.clear(); app.stat.clear(); app.astat.clear(); app.gen=[]; app.archive={}; pr(C_YELLOW+"brain wiped"+C_RESET)
+            elif c=="wipe": app.fresh(); pr(C_YELLOW+"brain wiped"+C_RESET)
             elif c=="save": pr("saved" if app.save() else "save failed")
             elif c=="load": pr("loaded %d steps"%app.load())
             elif c=="demo": demo(app)
             else: pr(HELP)
         except Exception as ex: pr(C_RED+"error: %r"%(ex,)+C_RESET)
-        if c in ("s","x","go","do"): app.dash(); app.save()
+        if c in ("s","x","go","do"): app.sync(); app.dash(); app.save()
     app.save()
 
 if __name__=="__main__": main()

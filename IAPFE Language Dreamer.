@@ -53,7 +53,24 @@ cat dog bird swim swims fly flies run runs walk walked jumps want wanted wants l
 food moon book good room cool tool blue clue glue true drew grew
 make made take took give gave come came love live have
 cart care card dark park part star start stop step
-water paper table little apple sun sunny rain rainy house horse mouse home hope hot hat tomato to too two
+water paper table little apple sun sunny rain rainy house horse mouse home hope hot hat tomato to too two the dog runs
+the cat sleeps
+the bird flies
+the elephant walks
+the boy plays
+the girl reads
+the fish swims
+the phone rings
+the sun shines
+the rain falls
+the little dog runs
+the dog sees the cat
+the cat sees the bird
+the boy wants food
+the girl likes music
+the farmer grows food
+the farmer plants seeds
+the child reads a book
 """.split()
 
 PHRASES=[

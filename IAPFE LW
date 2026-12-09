@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+# IAPFE-LW v1.0 - Single-file self-contained merge of IAPFE-L v3.4.0 + IAPFE-W v12
+# Phase 2 build, Phase 1 scope only. Parents untouched.
+# Architecture: SimAL (letters) + SimAW (world) stay separate. Two Brain instances, two Dreamers.
+# Bridge only sees observe() + verify(), never private SimA internals. Separate clocks, separate saves.
+# Commands: s/x/go/do = WORLD (W), ls/lx = LANGUAGE (L), say <sentence> = bridge, probe/sentence = L check, ground = bridge table
+import random, sys, json, os, math, textwrap, bisect
+from collections import Counter, defaultdict
+W=72; SAVE_L="iapfe_lw_brain_L.json"; SAVE_W="iapfe_lw_brain_W.json"; FZ=frozenset()
+C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'; C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
+def fs(f): return f[0]+"("+",".join(f[1:])+")"
+def fset(s): return " ".join(fs(f) for f in sorted(s)) or "-"
+def Ljoin(a): return " ".join(a)
+def wr(s, ind="  "): return "\n".join(textwrap.wrap(str(s),W,initial_indent=ind,subsequent_indent=ind+"  ")) or ind
+def pr(s=""): print(s)
+def rule(c="-"): pr(C_CYAN+c*W+C_RESET)
+# ---------- LANGUAGE side constants ----------
+ALPHABET=tuple("abcdefghijklmnopqrstuvwxyz"); SPACE=' '; SYMBOLS=ALPHABET+(SPACE,)
+RUNGS_L=(4,8); RUNG_FACT_L={4:'has4',8:'has8'}; ENDO_L=('last','state','expects','complete','has','has2','has4','has8'); CORE_PRED_L=('expects','complete','has','length','last','state')
+LEMMA={'eats':'eat','sleeps':'sleep','flies':'fly','walks':'walk','plays':'play','reads':'read','swims':'swim','rings':'ring','shines':'shine','falls':'fall','runs':'run','sees':'see','wants':'want','likes':'like','grows':'grow','plants':'plant','seeds':'seed','berries':'berries'}
+# WORD_CLASSES extended with W nouns/verbs as new members, L classes preserved
+WORD_CLASSES={
+ 'DET':{"the","a"}, 'NOUN':{"cat","dog","bird","fish","boy","girl","child","farmer","elephant","phone","sun","rain","book","food","house","farm","music","seeds","seed","coin","hoe","bucket","axe","wood","water","berries","wheat","bread","flint","spear","meat"},
+ 'VERB':{"eats","sleeps","flies","walks","plays","reads","swims","rings","shines","falls","runs","sees","wants","likes","grows","plants","eat","sleep","fly","walk","play","read","swim","ring","shine","fall","run","see","want","like","grow","plant","go","buy","sell","chop","fetch","forage","till","water","harvest","light","bake","gather","craft","hunt"},
+ 'ADJ':{"little","sunny","rainy"}, 'ADV':{"quickly"}, 'LOC':{"home","field","forest","river","market"},
+}
+SENTENCE_PATTERNS=[
+ ("DET","NOUN","VERB"), ("DET","ADJ","NOUN","VERB"), ("DET","NOUN","VERB","DET","NOUN"), ("DET","NOUN","VERB","NOUN"), ("DET","ADJ","NOUN","VERB","DET","NOUN"),
+ ("VERB","NOUN"), ("VERB","DET","NOUN"), ("VERB","LOC"), ("VERB","DET","NOUN","LOC"),
+]
+def sentence_pattern(words):
+    opts=[[c for c,ws in WORD_CLASSES.items() if w in ws] for w in words]
+    if any(not o for o in opts): return None
+    def dfs(i, cur):
+        if i==len(words):
+            t=tuple(cur); return t if t in SENTENCE_PATTERNS else None
+        for c in opts[i]:
+            r=dfs(i+1, cur+[c])
+            if r: return r
+        return None
+    return dfs(0,[])
+def classify_sentence(text):
+    words=text.strip().lower().split()
+    if not words: return {"valid":False,"reason":"empty"}
+    pat=sentence_pattern(words)
+    if pat: return {"valid":True,"pattern":pat,"words":words}
+    unknown=[w for w in words if not any(w in ws for ws in WORD_CLASSES.values())]
+    if unknown: return {"valid":False,"reason":"unknown word(s): "+", ".join(unknown),"words":words}
+    return {"valid":False,"reason":"words known but order does not match any reusable pattern","words":words}
+WORDS="""
+phone phase phrase phantom pharmacy dolphin elephant alphabet nephew orphan graph photo paragraph telephone physics
+the then thin think this that those thing three thread throw through thumb
+chat chip check cheese church child chin chair chop each reach teach beach
+ship shop shell shoe shut fish wish dish push brush she farm farming
+learn learned learnt turn burn earn heard heart hear near year dear bread head read lead bean beam leaf meat seat team tea sea
+cat dog bird swim swims fly flies run runs walk walked jumps want wanted wants look looked looks play played plays help helped helps talk talked talks
+food moon book good room cool tool blue clue glue true drew grew
+make made take took give gave come came love live have
+cart care card dark park part star start stop step
+water paper table little apple sun sunny rain rainy house horse mouse home hope hot hat tomato to too two the dog runs
+the cat sleeps the bird flies the elephant walks the boy plays the girl reads the fish swims the phone rings the sun shines the rain falls the little dog runs
+the dog sees the cat the cat sees the bird the boy wants food the girl likes music the farmer grows food the farmer plants seeds the child reads a book
+the cat eats the dog eats food the cat eats food the bird eats seeds
+""".split()
+PHRASES=["a cat","the dog","cat dog","to the","in the","on the","a dog","the cat","the phone","the photo","a book","the house","the farm","to go","in time","a phase","the child","on farm","the cat eats","the dog eats food","the cat eats food","the bird eats seeds","buy wood","go market","go home","light fire","eat bread","buy seed","plant seed"]
+def bigram_table(seqs):
+    out=set()
+    for seq in seqs:
+        prev='^'
+        for ch in seq: out.add((prev,ch)); prev=ch
+    return out
+LEXICON_FILE="iapfe_lexicon.txt"
+def load_lexicon(path=LEXICON_FILE):
+    if not os.path.isfile(path): return None, "not installed"
+    entries=set()
+    try:
+        with open(path,"r",encoding="utf-8") as f:
+            for line in f:
+                e=line.strip().lower()
+                if e and not e.startswith("#") and all(ch in SYMBOLS for ch in e): entries.add(e)
+        return entries, "external file: %s (%d entries)"%(path,len(entries))
+    except OSError as exc: return None, "unavailable: %s"%exc
+class SimAL:
+    def __init__(self, words=None, phrases=None, lexicon=None, lexicon_status=None, seed=None):
+        self.words=set(WORDS if words is None else words); self.phrases=set(PHRASES if phrases is None else phrases)
+        self.lexicon_for_complete=self.words|self.phrases; self.bi=bigram_table(list(self.words)+list(self.phrases))
+        self.lexicon=None if lexicon is None else set(lexicon); self.lexicon_status=lexicon_status or ("curated fallback" if lexicon is None else "external"); self.rng=random.Random(seed); self.reset()
+    def reset(self): self.seq=[]; self.dead=False; self.t=0
+    def observe(self):
+        facts=set(); n=len(self.seq)
+        for rung in RUNGS_L:
+            if n>=rung: facts.add((RUNG_FACT_L[rung],'length','seq'))
+        facts.add(('expects','start') if not self.seq else ('last',self.seq[-1]))
+        if self.dead: facts.add(('state','dead'))
+        elif self.seq and "".join(self.seq) in self.lexicon_for_complete: facts.add(('complete','word'))
+        return frozenset(facts)
+    def apply(self, action):
+        verb=action[0]
+        if verb=='add' and len(action)>1 and action[1] in SYMBOLS and not self.dead:
+            prev=self.seq[-1] if self.seq else '^'; self.seq.append(action[1])
+            if (prev,action[1]) not in self.bi: self.dead=True
+        elif verb=='clear': self.seq=[]; self.dead=False
+        self.t+=1; return self.observe()
+    def verify(self, certificate):
+        candidate=certificate.get("word",""); steps=certificate.get("steps",[])
+        if not candidate or any(c not in SYMBOLS for c in candidate): return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN","sentence":"NOT_CHECKED","reason":"candidate must contain only a-z and space"}
+        if len(steps)!=len(candidate): return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN","sentence":"NOT_CHECKED","reason":"certificate length does not match candidate"}
+        prefix=""; proof_ok=True
+        for i,step in enumerate(steps):
+            expected={"index":i,"letter":candidate[i],"prefix":prefix}
+            if any(step.get(k)!=v for k,v in expected.items()): proof_ok=False; break
+            if step.get("source") not in ("ground","class_guess","unknown","schema"): proof_ok=False; break
+            prefix+=candidate[i]
+        proof="STRUCTURALLY_WELL_FORMED" if proof_ok else "INVALID"; prev='^'; rejected=[]
+        for ch in candidate:
+            if (prev,ch) not in self.bi: rejected.append((prev,ch))
+            prev=ch
+        grammar="ACCEPTED_BY_SIM_A_BIGRAM_MODEL" if not rejected else "GRAMMAR_CONFLICT"
+        lexical_set=self.lexicon if self.lexicon is not None else self.lexicon_for_complete
+        lexical=("CONFIRMED_IN_LEXICON" if candidate in lexical_set else "NOT_FOUND_IN_LEXICON")
+        if self.lexicon is None: lexical+="_CURATED_FALLBACK"
+        sent=classify_sentence(candidate)
+        if " " not in candidate.strip(): sentence="NOT_A_SENTENCE_SINGLE_WORD"
+        elif sent["valid"]: sentence="VALID_SENTENCE_PATTERN_%s"%("+".join(sent["pattern"]))
+        else: sentence="INVALID_SENTENCE: %s"%sent["reason"]
+        return {"proof":proof,"grammar":grammar,"lexical":lexical,"sentence":sentence,"rejected_transitions":rejected,"lexicon_source":self.lexicon_status}
+# ---------- WORLD side constants ----------
+LOCS=['home','field','forest','river','market']; ADJ={'home':['field','forest','market','river'],'field':['home'],'forest':['home'],'river':['home'],'market':['home']}
+PRICES={'seed':1,'hoe':3,'bucket':2,'axe':3,'wood':1}
+ITEMS=('coin','seed','hoe','bucket','axe','wood','water','berries','wheat','bread','flint','spear','fish','meat')
+RUNGS_W=(1,2,4,8,16); RUNG_FACT_W={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}; FACT_RUNG_W={v:k for k,v in RUNG_FACT_W.items()}
+def level_w(n): return min(len(RUNGS_W), int(n).bit_length()) if n>0 else 0
+def mersenne_w(n): return (1<<level_w(n))-1
+class SimAW:
+    def __init__(self, seed=None): self.rng=random.Random(seed); self.reset()
+    def reset(self):
+        self.t=0; self.loc='home'; self.inv=Counter({'coin':6}); self.energy=10; self.hunger=2
+        self.tilled=False; self.crop=None; self.growth=0; self.wet=0; self.cloud=0; self.rain=0; self.fire=0
+        self.axe_uses=0; self.base=3; self.sold=0; self.stock=3; self.frost=0
+        self.soil_q=self.rng.choice([0,1]); self.pest=self.rng.choice([0,1]); self.season=self.rng.choice([0,1,2])
+        self.mood=self.rng.choice([0,1]); self.well=self.rng.choice([0,1]); self.regrow=self.rng.choice([0,1]); self.luck=self.rng.choice([0,1])
+        self.trees=6; self.berries_n=3; self.fish_n=3; self.deer_n=2; self.flint_n=2
+    def price(self):
+        p=self.base+1-self.sold+(1 if self.mood else -1 if self.sold==0 else 0); return max(1,p)
+    def band(self):
+        p=self.price(); return 'low' if p<=2 else 'mid' if p<=4 else 'high'
+    def observe(self):
+        f={('at','agent',self.loc)}
+        for k,v in self.inv.items():
+            for r in RUNGS_W:
+                if v>=r: f.add((RUNG_FACT_W[r],'agent',k))
+        if self.tilled: f.add(('soil','field','tilled'))
+        if self.wet>0: f.add(('soil','field','wet'))
+        if self.crop: f.add(('crop','field',self.crop))
+        f.add(('price','wheat',self.band()))
+        if self.fire>0: f.add(('fire','home','lit'))
+        if self.cloud>0: f.add(('sky','world','cloudy'))
+        f.add(('phase','world','night' if self.t%24>=16 else 'day'))
+        if self.hunger>=8: f.add(('need','agent','hungry'))
+        if self.loc=='river' and self.fish_n>0: f.add(('fauna','river','fish'))
+        if self.loc=='forest' and self.deer_n>0: f.add(('fauna','forest','deer'))
+        if self.loc=='field' and self.flint_n>0: f.add(('resource','field','flint'))
+        return frozenset(f)
+    def _spend(self,n=1):
+        if self.energy<n: return False
+        self.energy-=n; return True
+    def apply(self,a):
+        v=a[0]; o=a[1] if len(a)>1 else None; I=self.inv; acted=False
+        if v=='go' and o in ADJ.get(self.loc,[]): self.loc=o; acted=True
+        elif v=='buy' and self.loc=='market' and o in PRICES and I['coin']>=PRICES[o] and not (o=='wood' and self.stock<=0):
+            I['coin']-=PRICES[o]; I[o]+=1; acted=True
+            if o=='wood': self.stock-=1
+        elif v=='sell' and self.loc=='market' and o in ('wheat','bread','wood','fish','meat') and I[o]>0:
+            I[o]-=1; I['coin']+= self.price() if o=='wheat' else 4 if o in ('bread','fish','meat') else 1; acted=True
+            if o=='wheat': self.sold+=1
+        elif v=='chop' and o=='tree' and self.loc=='forest' and I['axe']>0 and self.trees>0 and self._spend():
+            I['wood']+= 3 if self.luck else 2; self.trees-=1; self.axe_uses+=1; acted=True
+            if self.axe_uses>=4: I['axe']-=1; self.axe_uses=0
+        elif v=='gather' and o=='flint' and self.loc=='field' and self.flint_n>0 and self._spend():
+            I['flint']+=1; self.flint_n-=1; acted=True
+        elif v=='craft' and o=='spear' and self.loc=='home' and I['wood']>=1 and I['flint']>=1 and self._spend():
+            I['wood']-=1; I['flint']-=1; I['spear']+=1; acted=True
+        elif v=='hunt' and o=='fish' and self.loc=='river' and I['spear']>0 and self.fish_n>0 and self._spend():
+            I['fish']+=1; self.fish_n-=1; acted=True
+        elif v=='hunt' and o=='deer' and self.loc=='forest' and I['spear']>0 and self.deer_n>0 and self._spend():
+            I['meat']+=1; self.deer_n-=1; acted=True
+        elif v=='fetch' and o=='water' and self.loc=='river' and I['bucket']>0 and self._spend():
+            I['water']+= 2 if self.well else 1; acted=True
+        elif v=='forage' and o=='berries' and self.loc=='forest' and self.berries_n>0 and self._spend():
+            I['berries']+=1; self.berries_n-=1; acted=True
+        elif v=='till' and o=='soil' and self.loc=='field' and I['hoe']>0 and not self.tilled and self._spend():
+            self.tilled=True; acted=True
+        elif v=='plant' and o=='seed' and self.loc=='field' and I['seed']>0 and self.tilled and self.crop is None and self._spend():
+            I['seed']-=1; self.crop='seeded'; self.growth=0; acted=True
+        elif v=='water' and o=='crop' and self.loc=='field' and I['water']>0 and self._spend():
+            I['water']-=1; self.wet=6; acted=True
+        elif v=='harvest' and o=='crop' and self.loc=='field' and self.crop=='ripe' and self._spend():
+            I['wheat']+= 4 if self.soil_q else 3; I['seed']+=1; self.crop=None; self.growth=0; acted=True
+        elif v=='light' and o=='fire' and self.loc=='home' and I['wood']>0:
+            I['wood']-=1; self.fire=10; acted=True
+        elif v=='bake' and o=='bread' and self.loc=='home' and self.fire>0 and I['wheat']>=2 and self._spend():
+            I['wheat']-=2; I['bread']+=1; acted=True
+        elif v=='eat' and o in ('bread','berries','fish','meat') and I[o]>0:
+            I[o]-=1; self.hunger=max(0,self.hunger-(6 if o in ('bread','meat') else 3)); acted=True
+        elif v=='sleep' and self.loc=='home':
+            self.energy=10; self.stock=3; self.trees=min(6,self.trees+(2 if self.regrow else 1)); self.berries_n=3; self.fish_n=3; self.deer_n=2; self.flint_n=2; acted=True
+            for _ in range(7): self._tick()
+            return self.observe()
+        self._tick(); return self.observe()
+    def _tick(self):
+        self.t+=1; self.hunger=min(14,self.hunger+1)
+        if self.frost>0: self.frost-=1
+        elif self.t%24>=16 and self.rng.random()<0.15: self.frost=4
+        if self.hunger>=12: self.energy=max(0,self.energy-1)
+        if self.fire>0: self.fire-=1
+        if self.wet>0:
+            self.wet-=1
+            if self.crop and self.frost<=0:
+                step=1 + (1 if self.soil_q else 0) - (1 if self.pest else 0) + (1 if self.season==2 else 0)
+                self.growth+=max(0,step)
+                if self.crop=='seeded' and self.growth>=4: self.crop='sprout'
+                elif self.crop=='sprout' and self.growth>=8: self.crop='ripe'
+        if self.cloud>0:
+            self.cloud-=1
+            if self.cloud==0: self.rain=3
+        elif self.rain>0: self.rain-=1; self.wet=6
+        elif self.rng.random()<0.06: self.cloud=2
+        if self.t%12==0: self.base=min(4,max(2,self.base+self.rng.choice([-1,0,1])))
+        if self.t%6==0 and self.sold>0: self.sold-=1
+        if self.t%8==0:
+            if self.rng.random()<0.3: self.fish_n=min(5, self.fish_n+1)
+            if self.rng.random()<0.3: self.deer_n=min(4, self.deer_n+1)
+            if self.rng.random()<0.3: self.flint_n=min(3, self.flint_n+1)
+ACTIONS_L=[('add',c) for c in SYMBOLS]+[('clear',),('wait',)]; GOALS_L=[('complete','word')]
+ACTIONS_W=([('wait',),('sleep',)]+[('go',x) for x in LOCS+['moon']]+[('buy',x) for x in ('seed','hoe','bucket','axe','wood','bread')]+[('sell',x) for x in ('wheat','bread','wood','seed','fish','meat')]+[('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),('bake','bread'),('eat','bread'),('eat','berries'),('eat','wheat'),('gather','flint'),('craft','spear'),('hunt','fish'),('hunt','deer')])
+GOALS_W=[('has','agent','wheat'),('has','agent','bread'),('crop','field','ripe'),('has','agent','wood'),('fire','home','lit'),('has8','agent','coin'),('has','agent','hoe'),('has','agent','bucket'),('has','agent','axe'),('has','agent','seed'),('soil','field','wet'),('crop','field','sprout'),('has','agent','spear'),('has','agent','fish'),('has','agent','meat')]
+
+# ---------- Shared brain machinery (one engine, two instances) ----------
+class KG:
+    def __init__(s): s.kind={}; s.meta={}; s.out=defaultdict(list); s.inn=defaultdict(list)
+    def node(s,i,k,**m): s.kind[i]=k; s.meta[i]=m
+    def edge(s,u,v,k,w=1.0): s.out[u].append((v,k,w)); s.inn[v].append((u,k,w))
+    def relevance(s,goal,hops=7,decay=0.72):
+        act={goal:1.0}; fr={goal}
+        for _ in range(hops):
+            nx=set()
+            for v in fr:
+                for u,k,w in s.inn.get(v,[]):
+                    if k in ('neg','gates'): continue
+                    y=act[v]*decay*max(w,0.25)
+                    if y>act.get(u,0)+1e-9: act[u]=y; nx.add(u)
+            fr=nx
+        return act
+class Op:
+    def __init__(s,a,pre,add,dele,ev): s.a,s.pre,s.add,s.dele,s.ev=a,pre,add,dele,ev; s.con=0; s.core=FZ; s.nopre=FZ; s.ever=FZ; s.pidx=[]; s.rem=[]; s.last=0
+    conf=property(lambda s: s.ev/(s.ev+s.con+1.0))
+class Ent:
+    def __init__(s,a,pre,ppre,add,dele,src,conf,ev,tag="",tog=FZ,nopre=FZ,fail=0.0): s.a,s.pre,s.ppre,s.add,s.dele,s.src,s.conf,s.ev,s.tag,s.tog,s.nopre,s.fail=a,pre,ppre,add,dele,src,conf,ev,tag,tog,nopre,fail
+class Sch:
+    def __init__(s,verb,pre,add,dele,members): s.verb,s.pre,s.add,s.dele,s.members=verb,pre,add,dele,members; s.ev=sum(members.values())
+    conf=property(lambda s: s.ev/(s.ev+2.0))
+    name=lambda s: s.verb+"(?x)"
+def lift_fs(fs_,c): return frozenset(tuple('?x' if (i>0 and x==c) else x for i,x in enumerate(f)) for f in fs_)
+def ground_fs(fs_,c): return frozenset(tuple(c if x=='?x' else x for x in f) for f in fs_)
+class Codec:
+    def __init__(s): s.idx={}
+    def bit(s,f):
+        i=s.idx.get(f)
+        if i is None: i=s.idx[f]=len(s.idx)
+        return i
+    def enc(s,st):
+        m=0
+        for f in st: m|=1<<s.bit(f)
+        return m
+class Brain:
+    def __init__(s, actions, enable_timers_latents=False):
+        s.actions=list(actions); s.enable=enable_timers_latents
+        s.tr=[]; s.cur_ep=1; s.timers=[]; s.hyps=[]; s.alts={}; s.exo=set(); s.own=set(); s.toggles=set(); s.ops=[]; s.schemas=[]; s.ent=defaultdict(list); s.adders=defaultdict(list); s.nsamp=Counter(); s.seen={}; s.clock={}; s.effs=[]; s.epstart=[]; s.g=None; s._gn=-1; s.rebuild(True)
+    def add(s,b,a,af,Tb,Ta): s.tr.append((b,tuple(a),af,len(s.tr)+1,Tb,Ta,s.cur_ep)); s.rebuild()
+    def eff(s,b,a,af):
+        ex,own=s.exo,s.own; ad=frozenset(f for f in af-b if (f,'+') not in ex or (a,(f,'+')) in own); de=frozenset(f for f in b-af if (f,'-') not in ex or (a,(f,'-')) in own); return ad,de
+    def rebuild(s,force=False):
+        tr=s.tr; ex=set(); acts=defaultdict(set); solo=Counter(); ntr=Counter()
+        for b,a,af,i,Tb,Ta,ep in tr:
+            C=[(f,'+') for f in af-b]+[(f,'-') for f in b-af]; ntr[a]+=1
+            sw=len(C)==2 and C[0][0][0]==C[1][0][0] and C[0][1]!=C[1][1]
+            for k in C:
+                acts[k].add(a)
+                if len(C)==1 or sw: solo[k]+=1
+            if a==('wait',): ex|=set(C)
+        ex|={k for k in acts if k[0][1]!='agent' and len(acts[k])>=3 and solo[k]>=2}
+        occ=defaultdict(Counter)
+        for b,a,af,i,Tb,Ta,ep in tr:
+            if a==('wait',): continue
+            for f in af-b:
+                if (f,'+') in ex: occ[a][(f,'+')]+=1
+            for f in b-af:
+                if (f,'-') in ex: occ[a][(f,'-')]+=1
+        s.own={(a,k) for a,c in occ.items() for k,v in c.items() if v>=2 and v/ntr[a]>=0.35}; s.exo=ex; s.toggles={f for f,d in ex if (f,'-' if d=='+' else '+') in ex}
+        s.effs=[]; s.epstart=[]; groups=defaultdict(list); allt=defaultdict(list); s.nsamp=Counter(); s.seen={}; clock=defaultdict(list); last_ep=None; st=0
+        for k,(b,a,af,i,Tb,Ta,ep) in enumerate(tr):
+            if ep!=last_ep: st=k; last_ep=ep
+            s.epstart.append(st); s.nsamp[a]+=1
+            for f in b|af: s.seen.setdefault(f,i)
+            ad,de=s.eff(b,a,af) if a!=('wait',) else (FZ,FZ); s.effs.append((ad,de))
+            for f in af-b:
+                if (f,'+') in ex and (a,(f,'+')) not in s.own: clock[(f,'+')].append(Ta)
+            for f in b-af:
+                if (f,'-') in ex and (a,(f,'-')) not in s.own: clock[(f,'-')].append(Ta)
+            if a==('wait',): continue
+            allt[a].append((b,ad,de,i))
+            if ad or de: groups[(a,ad,de)].append((b,i))
+        s.clock=clock; ops=[]
+        for (a,ad,de),lst in groups.items():
+            bs=[x[0] for x in lst]; o=Op(a,frozenset.intersection(*bs),ad,de,len(bs)); o.pidx=[x[1] for x in lst]; o.ever=frozenset().union(*bs); o.last=o.pidx[-1]
+            negs=[(b,i) for b,ad2,de2,i in allt[a] if (ad2,de2)!=(ad,de)]; o.core=s.essential(o,[x[0] for x in negs])
+            syms=(set(a[1:])|{x for f in ad|de for x in f[1:]})-{'agent','world'}; rem=[(b,i) for b,i in negs if o.pre<=b]; nop=set()
+            while rem:
+                pool=set().union(*[b for b,i in rem])-o.ever-s.toggles; cand=[(sum(1 for b,i in rem if f in b),str(f),f) for f in pool if any(x in syms for x in f[1:])]
+                if not cand: break
+                k2,_,best=max(cand)
+                if k2==0: break
+                nop.add(best); rem=[(b,i) for b,i in rem if best not in b]
+            o.nopre=frozenset(nop); o.rem=[i for b,i in rem]; o.con=len(rem); ops.append(o)
+        s.ops=sorted(ops,key=lambda o:(o.a,-o.ev)); s.make_schemas()
+        if s.enable and (force or len(tr)%12==0): s.abduce()
+        s.index()
+    @staticmethod
+    def essential(o,negb):
+        core=set(); rem=[n for n in negb if not o.pre<=n]
+        while rem:
+            cand=[(sum(1 for n in rem if f not in n),str(f),f) for f in o.pre-core]
+            if not cand: break
+            k,_,best=max(cand)
+            if k==0: break
+            core.add(best); rem=[n for n in rem if best in n]
+        return frozenset(core)
+    def make_schemas(s):
+        g=defaultdict(dict)
+        for o in s.ops:
+            if len(o.a)!=2 or o.ev<2: continue
+            c=o.a[1]; key=(o.a[0],lift_fs(o.core,c),lift_fs(o.add,c),lift_fs(o.dele,c)); g[key][c]=g[key].get(c,0)+o.ev
+        g2=defaultdict(dict)
+        for o in s.ops:
+            if len(o.a)!=2 or o.ev<2: continue
+            c=o.a[1]
+            def lift2(fs_):
+                out=set()
+                for f in fs_:
+                    nf=[]
+                    for i,x in enumerate(f):
+                        if x==c: nf.append('?x')
+                        elif i==2 and f[0] in ('at','fauna','resource'): nf.append('?loc')
+                        else: nf.append(x)
+                    out.add(tuple(nf))
+                return frozenset(out)
+            key=(o.a[0]+':loc',lift2(o.core),lift2(o.add),lift2(o.dele)); g2[key][c]=g2[key].get(c,0)+o.ev
+        schemas=[Sch(k[0],k[1],k[2],k[3],m) for k,m in g.items() if len(m)>=2]
+        for k,m in g2.items():
+            if len(m)>=2: schemas.append(Sch(k[0],k[1],k[2],k[3],m))
+        s.schemas=schemas
+    def index(s):
+        s.ent=defaultdict(list); s.adders=defaultdict(list)
+        def put(e):
+            s.ent[e.a].append(e)
+            for f in e.add: s.adders[f].append(e)
+        for o in s.ops: put(Ent(o.a,o.pre-s.toggles,o.core-s.toggles,o.add,o.dele,'ground',o.conf,o.ev,"",frozenset(o.core & s.toggles),o.nopre,o.con/(o.ev+o.con+1e-9)))
+        for a in s.actions:
+            if len(a)==2 and s.nsamp[a]<2:
+                for sc in s.schemas:
+                    verb=sc.verb.split(':')[0]
+                    if verb!=a[0]: continue
+                    def grd(fs_):
+                        out=set()
+                        for f in fs_: out.add(tuple(a[1] if x in ('?x','?loc') else x for x in f))
+                        return frozenset(out)
+                    pre=grd(sc.pre)-s.toggles; put(Ent(a,pre,pre,grd(sc.add),grd(sc.dele),'schema',sc.conf*0.6,sc.ev,sc.name(),FZ,FZ,0.4))
+        if s.enable:
+            for i,t in enumerate(s.timers):
+                pre=frozenset({t['c']}|({t['g']} if t['g'] else set())); put(Ent(('wait',),pre,pre,t['add'],t['del'],'timer',max(0.2,1-t['cv']),t['n'],"timer#%d"%i))
+    def predict(s,state,a):
+        c=[e for e in s.ent.get(a,[]) if e.src!='timer' and e.pre<=state and not (e.nopre & state)]; base=None
+        if c: c.sort(key=lambda e:(e.src!='ground',-len(e.pre),-e.conf)); base=c[0]
+        if s.enable:
+            for h in s.hyps:
+                if h['kind']=='resource' and base and a in h['S'] and s.res_now(h)>=h['theta']: return Ent(a,FZ,FZ,FZ,FZ,'abduced',h['score'],0,'energy',fail=1.0)
+                if h['kind']=='wear' and base and h['a']==a and s.wear_now(h)>=h['theta']: return Ent(a,base.pre,base.ppre,base.add,base.dele|{h['f']},'abduced',h['score'],0,'wear')
+        return base
+    def nzs(s,m): return bool(s.effs[m][0] or s.effs[m][1])
+    def res_now(s,h,k=None):
+        tr=s.tr; cnt=0
+        for m in range((len(tr) if k is None else k)-1,-1,-1):
+            if tr[m][6]!=s.cur_ep and k is None: break
+            b,a=tr[m][0],tr[m][1]
+            if a==h['b'] and (h['q'] is None or h['q'] in b): break
+            if a in h['S'] and s.nzs(m): cnt+=1
+        return cnt
+    def wear_now(s,h):
+        tr=s.tr; cnt=0
+        for m in range(len(tr)-1,-1,-1):
+            if tr[m][6]!=s.cur_ep: break
+            if h['f'] in tr[m][2]-tr[m][0]: break
+            if tr[m][1]==h['a'] and s.nzs(m): cnt+=1
+        return cnt
+    def plan(s,goal,state):
+        s.nodes=0; r=s.achieve(goal,state,0,FZ); return r[0] if r else None
+    def achieve(s,f,st,d,stack):
+        if f in st: return [],st
+        s.nodes+=1
+        if d>18 or f in stack or s.nodes>4000: return None
+        cands=sorted((e for e in s.adders.get(f,[]) if f not in e.dele),key=lambda e:(-e.conf,len(e.ppre)))
+        for e in cands[:5]:
+            plan,cur,ok=[],st,True
+            for _ in range(3):
+                for p in sorted(e.ppre,key=str):
+                    if p in cur: continue
+                    r=s.achieve(p,cur,d+1,stack|{f})
+                    if r is None: ok=False; break
+                    plan+=r[0]; cur=r[1]
+                if not ok or e.ppre<=cur: break
+            if not ok or not e.ppre<=cur: continue
+            nxt=(cur-e.dele)|e.add
+            if f in nxt: return plan+[e],nxt
+        return None
+    def abduce(s): s.timers=s.find_timers(); s.hyps,s.alts=s.find_latents()
+    def find_timers(s):
+        tr=s.tr; ev=defaultdict(list); out=[]
+        for k,(b,a,af,i,Tb,Ta,ep) in enumerate(tr):
+            for f in af-b:
+                if (f,'+') in s.exo and (a,(f,'+')) not in s.own: ev[f].append(k)
+        for u,ks in ev.items():
+            if len(ks)<2: continue
+            per=[]
+            for k in ks:
+                d={}
+                for m in range(max(s.epstart[k],k-14),k):
+                    for f in tr[m][2]-tr[m][0]: d[f]=m
+                per.append((k,d))
+            cnt=Counter(c for k,d in per for c in d if c!=u); best=None
+            for c,v in cnt.items():
+                if v<max(2,0.6*len(ks)): continue
+                dw=[tr[k][5]-tr[d[c]][5] for k,d in per if c in d]; mean=sum(dw)/len(dw)
+                if mean<=0: continue
+                sd=math.sqrt(sum((x-mean)**2 for x in dw)/len(dw)); cv=sd/mean; rec=(cv,-len(dw),str(c))
+                if best is None or rec<best[0]: best=(rec,c,dw,mean,sd,cv)
+            if not best: continue
+            _,c,dw,mean,sd,cv=best; g=None; usable=[(k,d) for k,d in per if c in d]; gc=Counter(f for k,d in usable for m in range(d[c]+1,k+1) for f in tr[m][0]); gbest=None
+            for gf,v in gc.items():
+                if gf in (c,u) or v<1: continue
+                gd=[sum(tr[m][5]-tr[m][4] for m in range(d[c]+1,k+1) if gf in tr[m][0]) for k,d in usable]
+                if sum(1 for x in gd if x>0)<len(gd): continue
+                gm=sum(gd)/len(gd); gsd=math.sqrt(sum((x-gm)**2 for x in gd)/len(gd)); gcv=gsd/gm; rec=(gcv,str(gf))
+                if gbest is None or rec<gbest[0]: gbest=(rec,gf,gm,gsd,gcv)
+            if gbest and (gbest[4]<0.6*cv or (cv>0.2 and gbest[4]<=0.2)): g,mean,sd,cv=gbest[1],gbest[2],gbest[3],gbest[4]
+            n=len(usable)
+            if not ((n>=2 and cv<=0.2) or (n>=3 and cv<=0.4)): continue
+            adds=dels=None
+            for k in ks:
+                b,a,af=tr[k][0],tr[k][1],tr[k][2]; A=frozenset(f for f in af-b if (f,'+') in s.exo and (a,(f,'+')) not in s.own); D=frozenset(f for f in b-af if (f,'-') in s.exo and (a,(f,'-')) not in s.own); adds=A if adds is None else adds & A; dels=D if dels is None else dels & D
+            if u not in adds: continue
+            out.append({'u':u,'c':c,'g':g,'mean':mean,'sd':sd,'cv':cv,'n':n,'add':adds,'del':dels or FZ})
+        return out
+    @staticmethod
+    def best_split(vals,lab):
+        nN=sum(lab); nP=len(lab)-nN
+        if not nN or not nP: return 0.0,0
+        best=(0.0,0)
+        for th in sorted({v for v,l in zip(vals,lab) if l}):
+            if th<=0: continue
+            tp=sum(1 for v,l in zip(vals,lab) if l and v>=th); tn=sum(1 for v,l in zip(vals,lab) if (not l) and v<th); ba=(tp/nN+tn/nP)/2
+            if ba>best[0]+1e-9: best=(ba,th)
+        return best
+    def find_latents(s):
+        tr=s.tr; n=len(tr); hyps=[]; alts={}; nz=[bool(ad or de) for ad,de in s.effs]; P=set(); N=set()
+        for o in s.ops:
+            if o.con>0: P.update(i-1 for i in o.pidx); N.update(i-1 for i in o.rem if not nz[i-1])
+        P-=N
+        if len(N)>=3 and len(P)>=3:
+            pts=sorted(P|N); lab=[k in N for k in pts]; acts=sorted({tr[k][1] for k in range(n) if nz[k]}); pref={}
+            for a in acts:
+                p=[0]*(n+1)
+                for k in range(n): p[k+1]=p[k]+(1 if (tr[k][1]==a and nz[k]) else 0)
+                pref[a]=p
+            by=defaultdict(list)
+            for k in range(n): by[tr[k][1]].append(k)
+            cands=[]
+            for b,idx in by.items():
+                if sum(1 for k in idx if nz[k])>0.5*len(idx): continue
+                for q in [None]+sorted({f for k in idx for f in tr[k][0] if f[0]=='at'},key=str):
+                    ei=[k for k in idx if q is None or q in tr[k][0]]
+                    if not ei: continue
+                    tab=[]
+                    for k in pts:
+                        j=bisect.bisect_left(ei,k)-1; st0=ei[j]+1 if j>=0 and ei[j]>=s.epstart[k] else s.epstart[k]; tab.append({a:pref[a][k]-pref[a][st0] for a in acts})
+                    S=set(acts); ba,th=s.best_split([sum(r[a] for a in S) for r in tab],lab); cands.append((ba,b,q,tab,th))
+            cands.sort(key=lambda c:-c[0]); final=[]
+            for ba,b,q,tab,th in cands[:4]:
+                S=set(acts)
+                while len(S)>1:
+                    bestg=None
+                    for a in list(S):
+                        S2=S-{a}; ba2,th2=s.best_split([sum(r[x] for x in S2) for r in tab],lab)
+                        if ba2>=ba-1e-9 and (bestg is None or ba2>bestg[0]): bestg=(ba2,th2,a)
+                    if not bestg: break
+                    ba,th=bestg[0],bestg[1]; S.discard(bestg[2])
+                final.append((ba,-len(S),b,q,frozenset(S),th))
+            def _sk(item):
+                ba,nlen,b,q,S,th=item; qk=(0,q) if q is not None else (1,()); return (ba,nlen,b,qk,S,th)
+            final.sort(key=_sk,reverse=True); alts['resource']=[(f[0]*min(1,(len(P)+len(N))/12.0),"restore=%s%s count{%d acts}>=%d"%(Ljoin(f[2]),"@"+fs(f[3]) if f[3] else "",-f[1],f[5])) for f in final[:3]]
+            if final and final[0][0]>=0.88 and final[0][5]>0:
+                ba,_,b,q,S,th=final[0]; hyps.append({'kind':'resource','b':b,'q':q,'S':S,'theta':th,'ba':ba,'nP':len(P),'nN':len(N),'score':round(ba*min(1,(len(P)+len(N))/12.0),3)})
+        walts=[]
+        for a in {tr[k][1] for k in range(n) if nz[k]}:
+            ks=[k for k in range(n) if tr[k][1]==a and nz[k]]
+            if len(ks)<4: continue
+            facts={f for k in ks for f in tr[k][0] if f[0]=='has'}
+            for f in facts:
+                if sum(1 for k in ks if f in tr[k][0])<0.9*len(ks): continue
+                Nk=[k for k in ks if f in tr[k][0] and f not in tr[k][2]]
+                if len(Nk)<2 or len(Nk)>0.6*len(ks) or len(ks)-len(Nk)<2: continue
+                rises=[m for m in range(n) if f in tr[m][2]-tr[m][0]]; vals=[]
+                for k in ks:
+                    j=bisect.bisect_left(rises,k)-1; r0=rises[j] if j>=0 and rises[j]>=s.epstart[k] else s.epstart[k]-1; vals.append(bisect.bisect_left(ks,k)-bisect.bisect_right(ks,r0))
+                ba,th=s.best_split(vals,[k in Nk for k in ks])
+                if ba>=0.9 and th>0: sc=round(ba*min(1,len(ks)/8.0),3); walts.append((sc,"%s wears out %s after %d uses"%(Ljoin(a),fs(f),th))); hyps.append({'kind':'wear','a':a,'f':f,'theta':th,'ba':ba,'nP':len(ks)-len(Nk),'nN':len(Nk),'score':sc})
+        if walts: alts['wear']=sorted(walts,reverse=True)[:3]
+        hyps.sort(key=lambda h:-h['score']); return hyps,alts
+    def graph(s):
+        if s.g is not None and s._gn==len(s.tr): return s.g
+        g=KG()
+        for f in s.seen: g.node('f:'+fs(f),'fact')
+        for a in s.actions: g.node('a:'+Ljoin(a),'action')
+        for i,o in enumerate(s.ops):
+            r='r:%d'%i; g.node(r,'rule',conf=o.conf,ev=o.ev,con=o.con); g.edge('a:'+Ljoin(o.a),r,'perf',o.conf)
+            for f in o.core: g.edge('f:'+fs(f),r,'req',1.0)
+            for f in o.nopre: g.edge('f:'+fs(f),r,'neg',1.0)
+            for f in o.add: g.edge(r,'f:'+fs(f),'add',o.conf)
+            for f in o.dele: g.edge(r,'f:'+fs(f),'del',o.conf)
+        for i,t in enumerate(s.timers):
+            r='t:%d'%i; g.node(r,'timer',cv=t['cv']); g.edge('a:wait',r,'perf',1-t['cv']); g.edge('f:'+fs(t['c']),r,'trig',1.0)
+            if t['g']: g.edge('f:'+fs(t['g']),r,'gate',1.0)
+            for f in t['add']: g.edge(r,'f:'+fs(f),'emit',1-t['cv'])
+        for i,h in enumerate(s.hyps):
+            r='h:%d'%i; g.node(r,'latent',kind=h['kind'],score=h['score'])
+            if h['kind']=='resource': g.edge('a:'+Ljoin(h['b']),r,'restores',h['score'])
+            else: g.edge(r,'a:'+Ljoin(h['a']),'gates',h['score'])
+        s.g=g; s._gn=len(s.tr); return g
+    def legal_table(s):
+        ok=defaultdict(set); bad=defaultdict(set)
+        for o in s.ops:
+            if o.a[0]!='add' or len(o.a)<2: continue
+            c=o.a[1]; prevs={f[1] for f in o.dele if f[0]=='last'}
+            if ('expects','start') in o.dele: prevs.add('^')
+            for p in prevs: (bad if ('state','dead') in o.add else ok)[p].add(c)
+        for p in list(bad): bad[p]-=ok.get(p,set())
+        return ok,bad
+    def classes(s,thr=.4,min_ctx=2):
+        ok,_=s.legal_table(); ctx=defaultdict(set)
+        for p,letters in ok.items():
+            for c in letters: ctx[c].add(p)
+        letters=sorted((c for c in ctx if len(ctx[c])>=min_ctx),key=lambda c:(-len(ctx[c]),c)); groups=[]
+        for c in letters:
+            for g in groups:
+                a,b=ctx[g[0]],ctx[c]
+                if len(a&b)/max(1,len(a|b))>=thr: g.append(c); break
+            else: groups.append([c])
+        return [sorted(g) for g in groups if len(g)>=2],ok,ctx
+class Branch:
+    __slots__=('st','acts','prob','val','prov','first','seen')
+    def __init__(s,st,acts,prob,val,prov,first,seen): s.st,s.acts,s.prob,s.val,s.prov,s.first,s.seen=st,acts,prob,val,prov,first,seen
+class Dreamer:
+    def __init__(s,brain,core_keys,beam=48,depth=12,budget=1000,gamma=0.9,lam=0.6,front=4):
+        s.brain=brain; s.core_keys=set(core_keys); s.beam=beam; s.depth=depth; s.budget=budget; s.gamma=gamma; s.lam=lam; s.front=front; s.codec=Codec(); s.generated=0
+    def core(s,st): return frozenset(f for f in st if f[0] in s.core_keys)
+    def score(s,br): return br.val+s.lam*math.log(max(1e-12,br.prob))
+    def candidates(s,st,only=None):
+        out=[]
+        for a in (s.brain.actions if only is None else [only]):
+            es=[e for e in s.brain.ent.get(a,[]) if e.pre<=st and not (e.nopre & st)]
+            if a==('wait',): es=[e for e in es if e.src=='timer']
+            else: es=[e for e in es if e.src!='timer']
+            seen=set()
+            for e in sorted(es,key=lambda x:(-x.conf,-x.ev,x.src,x.tag))[:4]:
+                nxt=(st-e.dele)|e.add; k=(a,s.codec.enc(nxt))
+                if k in seen: continue
+                seen.add(k); out.append((a,e,nxt))
+        return out
+    def outcomes(s,st,a): return {s.core(nxt) for _,_,nxt in s.candidates(st,a)}
+    def imagine(s,state,goal=None):
+        root=frozenset(state); known=set(s.brain.seen); beam=[Branch(root,[],1.0,0.0,(),None,root)]; best=None; best_goal=None; expanded=0; earlier={}
+        for depth in range(1,s.depth+1):
+            pool=[]
+            for br in beam:
+                for a,e,nxt in s.candidates(br.st):
+                    expanded+=1
+                    if expanded>s.budget: break
+                    if br.acts[-2:]==[a,a]: continue
+                    gain=len((nxt-br.st)-known); fresh=len(nxt-br.seen); goal_gain=4.0 if goal and goal in nxt and goal not in br.st else 0.0
+                    conf=max(0.02,min(0.99,e.conf))*(1.0-min(0.8,e.fail)); nprob=br.prob*conf; nval=br.val+(s.gamma**(depth-1))*(1.4*gain+0.35*fresh+goal_gain); nprov=br.prov+((a,e.src,e.tag,round(conf,3)),); first=nxt if not br.acts else br.first; nb=Branch(nxt,br.acts+[a],nprob,nval,nprov,first,br.seen|nxt); pool.append(nb); sc=s.score(nb)
+                    if best is None or sc>s.score(best): best=nb
+                    if goal and goal in nxt and goal not in root:
+                        if best_goal is None or sc>s.score(best_goal): best_goal=nb
+                if expanded>s.budget: break
+            if not pool or expanded>s.budget: break
+            front={}
+            for nb in pool:
+                k=s.codec.enc(nb.st); ev=earlier.get(k)
+                if ev and ev[0]>=nb.prob and ev[1]>=nb.val: continue
+                fr=front.setdefault(k,[])
+                if any(o.prob>=nb.prob and o.val>=nb.val for o in fr): continue
+                fr[:]=[o for o in fr if not (nb.prob>=o.prob and nb.val>=o.val)]; fr.append(nb)
+                if len(fr)>s.front: fr.sort(key=lambda x:-s.score(x)); del fr[s.front:]
+            for k,fr in front.items():
+                for o in fr:
+                    ev=earlier.get(k)
+                    if not ev or o.prob>ev[0] or o.val>ev[1]: earlier[k]=(max(o.prob,ev[0] if ev else 0.0),max(o.val,ev[1] if ev else 0.0))
+            beam=sorted((o for fr in front.values() for o in fr),key=lambda x:(-s.score(x),-x.prob,len(x.acts)))[:s.beam]
+            if goal and any(goal in o.st for o in beam): break
+        pick=best_goal or best
+        s.generated+=expanded
+        if not pick or not pick.acts: return None
+        return {'first_state':pick.first,'state':pick.st,'actions':pick.acts,'prob':pick.prob,'score':s.score(pick),'provenance':pick.prov,'expanded':expanded,'action':pick.acts[0],'steps':[{'index':i,'letter':a[1] if a[0]=='add' and len(a)>1 else '','prefix':'','source':src} for i,(a,src,tag,cf) in enumerate(pick.prov)]}
+    def recommend(s,state,goal=None): return s.imagine(state,goal)
+# ---------- Bridge: sentence <-> world action, learned by co-occurrence ----------
+def lemma(w): return LEMMA.get(w.lower(), w.lower())
+class Bridge:
+    def __init__(s): s.table={}; s.history=[]
+    def sentence_to_action(s, text):
+        words=text.strip().lower().split()
+        if not words: return None, "empty"
+        # imperative: VERB NOUN / VERB DET NOUN / VERB LOC  |  declarative: DET NOUN VERB ...
+        first=lemma(words[0]); 
+        if first in ('go','buy','sell','chop','fetch','forage','till','plant','water','harvest','light','bake','eat','sleep','gather','craft','hunt'):
+            obj=None
+            for w in words[1:]:
+                lw=lemma(w)
+                if lw in ('the','a'): continue
+                if lw in ('to',): continue
+                obj=lw; break
+            if first=='go' and obj in LOCS: return ('go',obj), "imperative go"
+            if first=='sleep' and obj is None: return ('sleep',), "imperative sleep"
+            if obj is None: return None, "imperative verb needs object"
+            cand=(first,obj)
+            if cand in ACTIONS_W: return cand, "imperative"
+            return None, "no such world action %s"% (cand,)
+        # declarative DET NOUN VERB ... -> take verb as action, noun as object if present
+        # e.g. the cat eats -> verb eats -> eat, but cat is agent not object, so no direct W action
+        return None, "declarative has no direct world action, agent is subject not object"
+    def action_to_sentence(s, action):
+        if not action: return ""
+        if len(action)==1: return action[0]
+        return "%s %s"%(action[0], action[1])
+    def learn(s, sentence, action, success):
+        key=(sentence.strip().lower(), tuple(action))
+        rec=s.table.get(key, {'ev':0,'ok':0,'fail':0})
+        rec['ev']+=1; rec['ok']+=1 if success else 0; rec['fail']+=0 if success else 1; s.table[key]=rec; s.history.append((sentence, tuple(action), bool(success))); del s.history[:-64]
+        return rec
+    def show(s):
+        if not s.table: return "  no grounding yet. Use: say buy wood  then  do buy wood  to teach it."
+        lines=[]
+        for (sent,act),rec in sorted(s.table.items()):
+            lines.append("  '%s' -> %s  ev=%d ok=%d fail=%d conf=%.2f"%(sent, Ljoin(act), rec['ev'], rec['ok'], rec['fail'], rec['ok']/max(1,rec['ev'])))
+        return "\n".join(lines)
+
+# ---------- LW App: two worlds, one bridge ----------
+def abskey_w(st): return frozenset(f for f in st if f[0] not in ('phase','need','sky','price'))
+def abskey_l(st): return frozenset(f for f in st if f[0] in ('last','state','expects'))
+def cell_w(st): return frozenset(f for f in st if f[0] in ('at','has','soil','crop','fire','fauna','resource'))
+def cell_l(st): return frozenset(f for f in st if f[0] in CORE_PRED_L)
+class LWApp:
+    def __init__(s, seed=None):
+        s.seed=seed; s.rng=random.Random(seed)
+        lex, lex_status = load_lexicon()
+        s.simL=SimAL(lexicon=lex, lexicon_status=lex_status, seed=seed)
+        s.simW=SimAW(seed=seed)
+        s.bL=Brain(ACTIONS_L, enable_timers_latents=False); s.bW=Brain(ACTIONS_W, enable_timers_latents=True)
+        s.dL=Dreamer(s.bL, CORE_PRED_L, beam=24, depth=8, budget=400); s.dW=Dreamer(s.bW, ('at','has','soil','crop','fire'), beam=48, depth=12, budget=1000)
+        s.bridge=Bridge(); s.TL=0; s.TW=0; s.ep=1
+        s.visL=Counter(); s.visW=Counter(); s.statL=Counter(); s.statW=Counter(); s.coverL=Counter(); s.coverW=Counter()
+        s.dream_statL=Counter(); s.dream_statW=Counter(); s.pendingL=None; s.pendingW=None
+        s.archiveL={cell_l(s.simL.observe()):{'path':[],'n':0}}; s.archiveW={cell_w(s.simW.observe()):{'path':[],'n':0}}
+        s.pathL=[]; s.pathW=[]; s.replayL=[]; s.replayW=[]; s.chunkL=0; s.chunkW=0; s.gen=[]
+    def new_episode(s):
+        s.simL.reset(); s.simW.reset(); s.ep+=1; s.bL.cur_ep+=1; s.bW.cur_ep+=1; s.pathL=[]; s.pathW=[]
+    def sync(s): s.bL.rebuild(True); s.bW.rebuild(True)
+    # ---- generic act ----
+    def _act(s, side, action, mode):
+        if side=='L':
+            sim, b, d, T = s.simL, s.bL, s.dL, s.TL
+            pending = s.pendingL if s.pendingL and s.pendingL.get('action')==action else None; s.pendingL=None
+            before=sim.observe(); ent=b.predict(before,action); outs=d.outcomes(before,action); t0=sim.t; after=sim.apply(action); dt=max(1,sim.t-t0)
+            ad,de=b.eff(before,action,after); pa,pd=(ent.add,ent.dele) if ent else (FZ,FZ); ok=pa==ad and pd==de; chg=bool(ad or de); src=ent.src if ent else 'none'
+            actual=d.core(after); covered=(actual in outs) or (not outs and actual==d.core(before)); s.coverL['in' if covered else 'out']+=1; dream_ok=None
+            if pending: dream_ok=d.core(after)==d.core(pending['first_state']); s.dream_statL[('first_step',dream_ok)]+=1
+            if action!=('wait',): s.statL[(src,ok,chg)]+=1
+            s.visL[(abskey_l(before),action)]+=1; b.add(before,action,after,s.TL,s.TL+dt); s.TL+=dt
+            if after!=before: s.pathL.append(action)
+            c=cell_l(after)
+            if c not in s.archiveL: s.archiveL[c]={'path':list(s.pathL),'n':0}
+            res=C_GREEN+"ok"+C_RESET if ok and chg else (C_GREEN+"--"+C_RESET if ok else C_RED+"MISS"+C_RESET)
+            if src=='none' and chg: res=C_YELLOW+"NEW"+C_RESET
+            delta=" ".join([C_GREEN+"+"+fs(f)+C_RESET for f in sorted(ad)]+[C_RED+"-"+fs(f)+C_RESET for f in sorted(de)])
+            line="%4d %-6s %-8s %-7s %-4s %s"%(len(b.tr),mode,Ljoin(action),src,res,delta)
+            if dream_ok is not None: line+="  dream="+(C_GREEN+"PASS" if dream_ok else C_RED+"MISS")+C_RESET
+            return line
+        else:
+            sim, b, d = s.simW, s.bW, s.dW
+            pending = s.pendingW if s.pendingW and s.pendingW.get('action')==action else None; s.pendingW=None
+            before=sim.observe(); ent=b.predict(before,action); outs=d.outcomes(before,action); t0=sim.t; after=sim.apply(action); dt=max(1,sim.t-t0)
+            ad,de=b.eff(before,action,after); pa,pd=(ent.add,ent.dele) if ent else (FZ,FZ); ok=pa==ad and pd==de; chg=bool(ad or de); src=ent.src if ent else 'none'
+            actual=d.core(after); covered=(actual in outs) or (not outs and actual==d.core(before)); s.coverW['in' if covered else 'out']+=1; dream_ok=None
+            if pending: dream_ok=d.core(after)==d.core(pending['first_state']); s.dream_statW[('first_step',dream_ok)]+=1
+            if action!=('wait',): s.statW[(src,ok,chg)]+=1
+            s.visW[(abskey_w(before),action)]+=1; b.add(before,action,after,s.TW,s.TW+dt); s.TW+=dt
+            if after!=before: s.pathW.append(action)
+            c=cell_w(after)
+            if c not in s.archiveW: s.archiveW[c]={'path':list(s.pathW),'n':0}
+            res=C_GREEN+"ok"+C_RESET if ok and chg else (C_GREEN+"--"+C_RESET if ok else C_RED+"MISS"+C_RESET)
+            if src=='none' and chg: res=C_YELLOW+"NEW"+C_RESET
+            delta=" ".join([C_GREEN+"+"+fs(f)+C_RESET for f in sorted(ad)]+[C_RED+"-"+fs(f)+C_RESET for f in sorted(de)])
+            line="%4d %-6s %-15s %-7s %-4s %s"%(len(b.tr),mode,Ljoin(action),src,res,delta)
+            if dream_ok is not None: line+="  dream="+(C_GREEN+"PASS" if dream_ok else C_RED+"MISS")+C_RESET
+            return line
+    def actL(s,a,mode): return s._act('L',a,mode)
+    def actW(s,a,mode): return s._act('W',a,mode)
+    def explore_L(s, goal=None):
+        state=s.simL.observe(); dream=s.dL.recommend(state,goal); s.pendingL=None; best=-1e9; chosen=None
+        for action in ACTIONS_L:
+            ent=s.bL.predict(state,action); n=s.bL.nsamp[action]; score=s.rng.random()*.6+(2 if n==0 else 1 if n<3 else 0); score-=2*s.visL[(abskey_l(state),action)]
+            if ent: score+=1.5*len([f for f in ent.add if f not in s.bL.seen])+.6
+            if action==('wait',): score-=3
+            if dream and action==dream['action']: score+=2.2+max(0,min(1.5,.25*dream['score']))
+            if score>best: best,chosen=score,action
+        if dream and chosen==dream['action']: s.pendingL=dream
+        return chosen
+    def explore_W(s, goal=None):
+        st=s.simW.observe(); b=s.bW; best,ba=-9,None; dream=s.dW.recommend(st,goal); s.pendingW=None; toks={x for f in st for x in f[1:]}; gt=fs(goal) if goal else ''; g=b.graph(); gid='f:'+fs(goal) if goal else None; rel=g.relevance(gid) if gid and gid in g.kind else {}; nulls=0
+        for m in range(max(0,len(b.tr)-6),len(b.tr)):
+            if b.tr[m][6]==b.cur_ep and not b.nzs(m) and b.tr[m][1]!=('wait',): nulls+=1
+        silent={a for a in ACTIONS_W if not any(o.a==a for o in b.ops) and a!=('wait',)}
+        for a in ACTIONS_W:
+            e=b.predict(st,a); n=b.nsamp[a]; sc=s.rng.random()*0.6+(2.0 if n==0 else 1.0 if n<3 else 0); sc-=0.4*s.visW[(abskey_w(st),a)]
+            if len(a)==2 and any(a[1] in t for t in toks): sc+=0.7
+            if e: sc+=1.5*len([f for f in e.add if f not in b.seen])+0.6
+            if a==('wait',): sc+=2.5 if n<3+len(b.tr)//40 else -0.7
+            if nulls>=4 and a in silent: sc+=2.0
+            if gt and len(a)==2 and a[1] in gt: sc+=1.2
+            sc+=1.8*rel.get('a:'+Ljoin(a),0)
+            if dream and a==dream['action']: sc+=2.2+max(0.0,min(1.5,0.25*dream['score']))
+            if sc>best: best,ba=sc,a
+        if dream and ba==dream['action']: s.pendingW=dream
+        return ba
+    def xstep_L(s, goal=None):
+        if s.replayL: s.pendingL=None; return s.actL(s.replayL.pop(0),'REPLAY')
+        if s.chunkL>0: s.chunkL-=1; return s.actL(s.explore_L(goal),'DREAM' if s.pendingL else 'EXPLR')
+        cells=[(k,v) for k,v in s.archiveL.items() if ('state','dead') not in k]
+        if not cells: s.simL.apply(('clear',)); return s.actL(('clear',),'RESET')
+        weights=[(.2+sum(1 for a in ACTIONS_L if len(a)==2 and s.visL[(abskey_l(k),a)]==0))/(1+v['n']) for k,v in cells]; key,entry=s.rng.choices(cells,weights)[0]; entry['n']+=1
+        if entry['path'] or s.simL.t>0: s.new_episode(); s.replayL=list(entry['path'])
+        s.chunkL=3+s.rng.randint(0,4); return s.xstep_L(goal)
+    def xstep_W(s, goal=None):
+        if s.replayW: s.pendingW=None; return s.actW(s.replayW.pop(0),'REPLAY')
+        if s.chunkW>0: s.chunkW-=1; a=s.explore_W(goal); return s.actW(a,'DREAM' if s.pendingW else 'EXPLR')
+        cells=list(s.archiveW.items()); wts=[1.0/(1+v['n'])*(1+0.15*len(k)) for k,v in cells]; k,v=s.rng.choices(cells,wts)[0]; v['n']+=1
+        if v['path'] or s.simW.t>0: s.new_episode(); s.replayW=list(v['path'])
+        s.chunkW=5+s.rng.randint(0,6); return s.xstep_W(goal)
+    def go_W(s, goal, maxn=80, quiet=False):
+        for _ in range(maxn):
+            st=s.simW.observe()
+            if goal in st: pr(C_GREEN+C_BOLD+"*** GOAL %s reached (world t=%d, brain steps %d)"%(fs(goal),s.simW.t,len(s.bW.tr))+C_RESET); return True
+            p=s.bW.plan(goal,st) if goal in s.bW.adders else None; line=None
+            if p: line=s.actW(p[0].a,'PLAN')
+            else: line=s.xstep_W(goal)
+            if not quiet: pr(line)
+        pr(C_RED+"--- goal %s not reached in %d steps"%(fs(goal),maxn)+C_RESET); return False
+    # ---- L checks ----
+    def certificate_L(s, candidate):
+        candidate=candidate.lower(); ok,bad=s.bL.legal_table(); groups,_,_=s.bL.classes(); class_of={c:g for g in groups for c in g}; steps=[]; prev='^'
+        for i,ch in enumerate(candidate):
+            if ch in ok.get(prev,()): source='ground'
+            elif any(x in ok.get(prev,()) for x in class_of.get(ch,[]) if x!=ch): source='class_guess'
+            else: source='unknown'
+            steps.append({"index":i,"letter":ch,"prefix":candidate[:i],"source":source}); prev=ch
+        return {"word":candidate,"steps":steps}
+    def probe_L(s, candidate):
+        candidate=" ".join(candidate.lower().split())
+        if not candidate or any(c not in SYMBOLS for c in candidate): pr(C_RED+"a-z and space only"+C_RESET); return
+        cert=s.certificate_L(candidate); result=s.simL.verify(cert); ok,bad=s.bL.legal_table(); groups,_,_=s.bL.classes(); class_of={c:g for g in groups for c in g}
+        pr(C_CYAN+C_BOLD+"PROBE '%s' — ESS proposal / independent USS verification"%candidate+C_RESET); prev='^'
+        for ch,step in zip(candidate,cert['steps']):
+            if ch in bad.get(prev,()): pred="ILLEGAL (learned counter-evidence)"
+            elif ch in ok.get(prev,()): pred="legal (learned rule)"
+            elif step['source']=='class_guess': pred="tentative (class inference)"
+            else: pred="unknown (no ESS evidence)"
+            pr("  %s after %-5s ESS: %-36s source=%s"%(repr(ch) if ch==' ' else ch, repr(prev) if prev==' ' else prev, pred, step['source'])); prev=ch
+        pr("  proof integrity : "+result['proof']); pr("  USS grammar     : "+result['grammar']); pr("  lexical verdict : "+result['lexical']); pr("  SENTENCE verdict: "+result.get('sentence','NOT_CHECKED')); pr("  lexicon source  : "+result['lexicon_source'])
+        if result['rejected_transitions']: pr("  rejected pairs  : "+", ".join("%s->%s"%x for x in result['rejected_transitions']))
+        if " " in candidate.strip():
+            sent=classify_sentence(candidate); pr("  sentence bus    : "+" + ".join("%s=%s"%(w, next((c for c,ws in WORD_CLASSES.items() if w in ws), "?")) for w in candidate.split()))
+            if sent["valid"]: pr("  pattern         : "+" + ".join(sent["pattern"])+"  — reusable, not memorised")
+            else: pr("  pattern         : NO MATCH — "+sent["reason"])
+        pr("  note: well-formed certificate proves only derivation coherence. Sentence validity comes from pattern + class, not memorisation."); rule()
+    def sentence_L(s, candidate):
+        candidate=" ".join(candidate.lower().split()); sent=classify_sentence(candidate)
+        pr(C_CYAN+C_BOLD+"SENTENCE '%s'"%candidate+C_RESET)
+        if sent["valid"]: pr("  VALID  pattern: "+" + ".join(sent["pattern"]))
+        else: pr("  INVALID: "+sent["reason"])
+        for pat in SENTENCE_PATTERNS: pr("  reusable pattern: "+" + ".join(pat))
+        s.probe_L(candidate)
+    # ---- Bridge: say / do ----
+    def say(s, text):
+        text=" ".join(text.lower().split()); sent=classify_sentence(text)
+        pr(C_CYAN+C_BOLD+"SAY '%s'"%text+C_RESET)
+        if not sent["valid"]: pr("  L grammar: INVALID — "+sent["reason"]); pr("  Bridge: no world action, grammar failed first."); return
+        pr("  L grammar: VALID pattern "+" + ".join(sent["pattern"]))
+        action, why = s.bridge.sentence_to_action(text)
+        if action is None: pr("  Bridge: %s"%why); pr("  Meaning: declarative sentence, no direct world action. It describes, it does not command."); s.probe_L(text); return
+        pr("  Bridge: '%s' -> world action %s (%s)"%(text, Ljoin(action), why))
+        # feasibility in W: can we do it now? dream a plan if goal-like
+        st=s.simW.observe(); ent=s.bW.predict(st, action)
+        # check if action would change state: try a dry mental check via predict
+        if ent and ent.pre<=st and not (ent.nopre & st): pr("  W feasibility: DOABLE NOW, predicted +%s -%s"%(fset(ent.add), fset(ent.dele)))
+        else: pr("  W feasibility: NOT DOABLE NOW from current state. Dreaming a plan to make it doable...")
+        # if action produces a goal fact, plan to it; else just report
+        # For buy/light etc, we can ask W dreamer for first step toward making preconditions true
+        dream=s.dW.recommend(st, None)
+        if dream: pr("  W dream first step: %s  prob %.3f"%(Ljoin(dream['action']), dream['prob']))
+        s.probe_L(text)
+    def do_W_cmd(s, parts):
+        # parse like W parse_action, with aliases
+        verb=parts[0].lower() if parts else ""; obj=parts[1].lower() if len(parts)>1 else None
+        aliases={'make':'craft','create':'craft','start':'light','get':'buy','purchase':'buy','collect':'forage','gather':'gather','pick':'harvest','reap':'harvest','rest':'sleep','nap':'sleep','fish':'hunt','kill':'hunt'}
+        if verb in aliases: verb=aliases[verb]
+        if verb in ('go','move','walk') and obj=='to' and len(parts)>2: obj=parts[2].lower()
+        action=None
+        for a in ACTIONS_W:
+            if a[0]==verb:
+                if len(a)==1: action=a; break
+                if obj is not None and a[1]==obj: action=a; break
+        if action is None: pr(C_RED+"Could not parse action."+C_RESET); return
+        before=s.simW.observe(); line=s.actW(action,'MAN'); pr(line)
+        after=s.simW.observe(); success=(after!=before)
+        sent=s.bridge.action_to_sentence(action)
+        rec=s.bridge.learn(sent, action, success)
+        pr("  Bridge learned: '%s' -> %s  ev=%d ok=%d (success=%s)"%(sent, Ljoin(action), rec['ev'], rec['ok'], success))
+        pr("  L narration: '%s'  pattern %s"%(sent, classify_sentence(sent).get("pattern","?") if classify_sentence(sent)["valid"] else "INVALID"))
+    # ---- views / save ----
+    def dash(s):
+        rule("="); pr(C_CYAN+C_BOLD+"IAPFE-LW v1.0  L steps %d | W steps %d | episode %d"%(len(s.bL.tr), len(s.bW.tr), s.ep)+C_RESET)
+        pr("L: rules %d | schemas %d | cells %d | facts seen %d"%(len(s.bL.ops), len(s.bL.schemas), len(s.archiveL), len(s.bL.seen)))
+        pr("W: rules %d | schemas %d | timers %d | hyps %d | cells %d | facts seen %d"%(len(s.bW.ops), len(s.bW.schemas), len(s.bW.timers), len(s.bW.hyps), len(s.archiveW), len(s.bW.seen)))
+        pr("Bridge grounding pairs: %d"%len(s.bridge.table))
+        pr("L seq: %s"%("".join(s.simL.seq) or "-")+(" [dead]" if s.simL.dead else ""))
+        inv={}
+        for f in s.simW.observe():
+            if f[0] in FACT_RUNG_W: inv[f[2]]=max(inv.get(f[2],0), FACT_RUNG_W[f[0]])
+        pr("W inv: %s | at %s | fire %s | crop %s"%(" ".join("%s>=%d"%kv for kv in sorted(inv.items())) or "-", s.simW.loc, s.simW.fire, s.simW.crop))
+        rule("=")
+    def show_ops(s, flt=""):
+        rule(); pr(C_CYAN+C_BOLD+"LEARNED OPERATORS L + W"+C_RESET)
+        for label, brain in (("L", s.bL), ("W", s.bW)):
+            pr("--- %s ---"%label)
+            n=0
+            for o in brain.ops:
+                if flt and flt not in Ljoin(o.a): continue
+                n+=1; pr(wr("%s ev=%d conf=%.2f if %s +%s -%s"%(Ljoin(o.a),o.ev,o.conf,fset(o.core or o.pre),fset(o.add),fset(o.dele))," "))
+            if not n: pr("  none")
+        rule()
+    def show_schemas(s):
+        rule(); pr(C_CYAN+C_BOLD+"LIFTED SCHEMAS L + W"+C_RESET)
+        for label, brain in (("L", s.bL), ("W", s.bW)):
+            pr("--- %s ---"%label)
+            for sc in brain.schemas: pr(C_YELLOW+"%s ev=%d conf=%.2f members: %s"%(sc.name(),sc.ev,sc.conf,", ".join(sorted(sc.members)))+C_RESET)
+        rule()
+    def show_ess(s):
+        rule(); pr(C_CYAN+C_BOLD+"ESS / USS — kept separate by design"+C_RESET)
+        pr("L: USS = symbol strings, ESS = learned pair rules + classes + sentence patterns. States are NOT merged with W.")
+        pr("W: USS huge (counts x locs x hidden 192), ESS = learned operators + schemas + timers + latents.")
+        pr("Bridge: grounding pairs %d, no merged state, no shared clock."%len(s.bridge.table)); rule()
+    def save(s):
+        try:
+            with open(SAVE_L,"w") as f: json.dump({'version':101,'ep':s.bL.cur_ep,'T':s.TL,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.bL.tr]}, f)
+            with open(SAVE_W,"w") as f: json.dump({'version':102,'ep':s.bW.cur_ep,'T':s.TW,'tr':[[sorted(map(list,b)),list(a),sorted(map(list,af)),i,Tb,Ta,ep] for b,a,af,i,Tb,Ta,ep in s.bW.tr]}, f)
+            return True
+        except Exception: return False
+    def load(s):
+        total=0
+        try:
+            with open(SAVE_L) as f: d=json.load(f)
+            if d.get('version')==101:
+                s.bL.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.bL.cur_ep=d.get('ep',1)+1; s.TL=d.get('T',0); s.bL.rebuild(True); total+=len(s.bL.tr)
+        except Exception: pass
+        try:
+            with open(SAVE_W) as f: d=json.load(f)
+            if d.get('version')==102:
+                s.bW.tr=[(frozenset(map(tuple,b)),tuple(a),frozenset(map(tuple,af)),i,Tb,Ta,ep) for b,a,af,i,Tb,Ta,ep in d['tr']]; s.bW.cur_ep=d.get('ep',1)+1; s.TW=d.get('T',0); s.bW.rebuild(True); total+=len(s.bW.tr)
+        except Exception: pass
+        return total
+HELP=f"""{C_BOLD}IAPFE-LW v1.0 Commands{C_RESET}
+ {C_CYAN}<enter>{C_RESET} one W step  {C_CYAN}x N{C_RESET} N W steps  {C_CYAN}ls{C_RESET} one L step  {C_CYAN}lx N{C_RESET} N L steps
+ {C_CYAN}go GOAL [N]{C_RESET} W autopilot  {C_CYAN}plan GOAL{C_RESET} W dream  {C_CYAN}do VERB OBJ{C_RESET} W manual + L narration + bridge learn
+ {C_CYAN}say BUY WOOD{C_RESET} bridge: L grammar + W feasibility + probe  {C_CYAN}probe WORD/SENTENCE{C_RESET} L check
+ {C_CYAN}sentence THE CAT EATS{C_RESET} L bus  {C_CYAN}ground{C_RESET} bridge table  {C_CYAN}dash|ops|sch|ess{C_RESET} views
+ {C_CYAN}ep|save|load|demo|quit{C_RESET}
+ L patterns: DET NOUN VERB | DET ADJ NOUN VERB | DET NOUN VERB DET NOUN | VERB NOUN | VERB DET NOUN | VERB LOC
+ W goals: wheat bread ripe sprout wet wood fire coin hoe bucket axe seed spear fish meat"""
+def parse_W_action(app, parts):
+    verb=parts[0].lower() if parts else ""; obj=parts[1].lower() if len(parts)>1 else None
+    aliases={'make':'craft','create':'craft','start':'light','get':'buy','purchase':'buy','collect':'forage','gather':'gather','pick':'harvest','reap':'harvest','rest':'sleep','nap':'sleep','fish':'hunt','kill':'hunt'}
+    if verb in aliases: verb=aliases[verb]
+    if verb in ('go','move','walk') and obj=='to' and len(parts)>2: obj=parts[2].lower()
+    for a in ACTIONS_W:
+        if a[0]==verb:
+            if len(a)==1: return a
+            if obj is not None and a[1]==obj: return a
+    return None
+def demo(app, n=120):
+    pr(C_MAGENTA+C_BOLD+"DEMO LW: %d W steps + 60 L steps, then say/do/ground"%n+C_RESET)
+    for _ in range(n):
+        line=app.xstep_W()
+        if "NEW" in line: pr(line)
+    for _ in range(60):
+        line=app.xstep_L()
+        if "NEW" in line: pr(line)
+    app.dash(); app.say("buy wood"); app.say("the cat eats"); app.say("the eats cat"); app.do_W_cmd(['buy','wood']); pr(app.bridge.show()); app.dash()
+def main():
+    app=LWApp(seed=None)
+    if "demo" in sys.argv: demo(app); return
+    n=app.load(); pr(C_CYAN+C_BOLD+"IAPFE-LW v1.0 — single file, two worlds, one bridge"+(f"  (loaded {n} steps)" if n else "")+C_RESET); pr(HELP); app.dash()
+    while True:
+        try: raw=input(f"{C_CYAN}iapfe-lw>{C_RESET} ").strip()
+        except (EOFError,KeyboardInterrupt): break
+        p=raw.split(); c=p[0].lower() if p else "s"
+        try:
+            if c in ("q","quit"): break
+            elif c=="s": pr(app.xstep_W())
+            elif c=="x":
+                for _ in range(int(p[1]) if len(p)>1 else 10): pr(app.xstep_W())
+            elif c=="ls": pr(app.xstep_L())
+            elif c=="lx":
+                for _ in range(int(p[1]) if len(p)>1 else 10): pr(app.xstep_L())
+            elif c=="go":
+                if len(p)<2: pr(C_RED+"usage: go GOAL"+C_RESET); continue
+                # resolve W goal by name
+                goal=None
+                for f in GOALS_W:
+                    if fs(f).replace("(","").replace(")","").replace(",","")==p[1].replace(" ","") or p[1] in fs(f): goal=f; break
+                if goal is None:
+                    for f in set(app.bW.seen)|set(GOALS_W):
+                        if p[1] in fs(f): goal=f; break
+                app.go_W(goal,int(p[2]) if len(p)>2 else 80) if goal else pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="plan":
+                if len(p)<2: pr(C_RED+"usage: plan GOAL"+C_RESET); continue
+                goal=None
+                for f in set(app.bW.seen)|set(GOALS_W):
+                    if p[1] in fs(f): goal=f; break
+                if goal:
+                    plan=app.bW.plan(goal, app.simW.observe()) if goal in app.bW.adders else None
+                    pr("dream plan: "+" -> ".join(Ljoin(e.a) for e in plan) if plan else "no plan yet, explore")
+                else: pr(C_RED+"unknown goal"+C_RESET)
+            elif c=="do": app.do_W_cmd(p[1:])
+            elif c=="say": app.say(" ".join(p[1:])) if len(p)>1 else pr(C_RED+"usage: say BUY WOOD"+C_RESET)
+            elif c=="probe": app.sync(); app.probe_L(" ".join(p[1:])) if len(p)>1 else pr(C_RED+"usage: probe THE CAT EATS"+C_RESET)
+            elif c=="sentence": app.sync(); app.sentence_L(" ".join(p[1:])) if len(p)>1 else pr(C_RED+"usage: sentence THE CAT EATS"+C_RESET)
+            elif c=="ground": pr(C_CYAN+C_BOLD+"BRIDGE GROUNDING"+C_RESET); pr(app.bridge.show()); rule()
+            elif c=="dash": app.sync(); app.dash()
+            elif c=="ops": app.sync(); app.show_ops(p[1] if len(p)>1 else "")
+            elif c in ("sch","gen"): app.sync(); app.show_schemas()
+            elif c=="ess": app.show_ess()
+            elif c=="ep": app.new_episode(); pr("new episode, both brains kept, both worlds reset together")
+            elif c=="save": pr("saved" if app.save() else "save failed")
+            elif c=="load": pr("loaded %d steps"%app.load())
+            elif c=="demo": demo(app)
+            else: pr(HELP)
+        except Exception as ex: pr(C_RED+"error: %r"%(ex,)+C_RESET)
+        if c in ("s","x","ls","lx","go","do","say"): app.sync(); app.dash(); app.save()
+    app.save()
+if __name__=="__main__": main()

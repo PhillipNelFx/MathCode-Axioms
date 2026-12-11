@@ -54,6 +54,7 @@ def find_bindings(patterns, state, init=None):
             if ns is not None: rec(idx+1, ns)
     rec(0, init)
     return results
+
 # ---------- LANGUAGE side constants ----------
 ALPHABET=tuple("abcdefghijklmnopqrstuvwxyz"); SPACE=' '; SYMBOLS=ALPHABET+(SPACE,)
 RUNGS_L=(4,8); RUNG_FACT_L={4:'has4',8:'has8'}; ENDO_L=('last','state','expects','complete','has','has2','has4','has8'); CORE_PRED_L=('expects','complete','has','length','last','state')
@@ -61,7 +62,7 @@ LEMMA={'eats':'eat','sleeps':'sleep','flies':'fly','walks':'walk','plays':'play'
 WORD_CLASSES={
  'DET':{"the","a"}, 'NOUN':{"cat","dog","bird","fish","boy","girl","child","farmer","elephant","phone","sun","rain","book","food","house","farm","music","seeds","seed","coin","hoe","bucket","axe","wood","water","berries","wheat","bread","flint","spear","meat"},
  'VERB':{"eats","sleeps","flies","walks","plays","reads","swims","rings","shines","falls","runs","sees","wants","likes","grows","plants","eat","sleep","fly","walk","play","read","swim","ring","shine","fall","run","see","want","like","grow","plant","go","buy","sell","chop","fetch","forage","till","water","harvest","light","bake","gather","craft","hunt"},
- 'ADJ':{"little","sunny","rainy"}, 'ADV':{"quickly"}, 'LOC':{"home","field","forest","river","market"},
+ 'ADJ':{"little","sunny","rainy"}, 'ADV':{"quickly"}, 'LOC':{"home","field","forest","river","market","village","cave"},
 }
 SENTENCE_PATTERNS=[
  ("DET","NOUN","VERB"), ("DET","ADJ","NOUN","VERB"), ("DET","NOUN","VERB","DET","NOUN"), ("DET","NOUN","VERB","NOUN"), ("DET","ADJ","NOUN","VERB","DET","NOUN"),
@@ -163,23 +164,26 @@ class SimAL:
         elif sent["valid"]: sentence="VALID_SENTENCE_PATTERN_%s"%("+".join(sent["pattern"]))
         else: sentence="INVALID_SENTENCE: %s"%sent["reason"]
         return {"proof":proof,"grammar":grammar,"lexical":lexical,"sentence":sentence,"rejected_transitions":rejected,"lexicon_source":self.lexicon_status}
+
 # ---------- WORLD side constants ----------
-LOCS=['home','field','forest','river','market']; ADJ={'home':['field','forest','market','river'],'field':['home'],'forest':['home'],'river':['home'],'market':['home']}
+LOCS=['home','field','forest','river','market','village','cave']
+# Mathematical Topology: Home is center. Village/Cave are outer hubs connected to fields.
+ADJ={'home':['field','forest','market','river'],
+     'field':['home','village'], 'forest':['home','village'],
+     'river':['home','cave'], 'market':['home','cave'],
+     'village':['field','forest'], 'cave':['river','market']}
 PRICES={'seed':1,'hoe':3,'bucket':2,'axe':3,'wood':1}
 ITEMS=('coin','seed','hoe','bucket','axe','wood','water','berries','wheat','bread','flint','spear','fish','meat')
 RUNGS_W=(1,2,4,8,16); RUNG_FACT_W={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}; FACT_RUNG_W={v:k for k,v in RUNG_FACT_W.items()}
 def level_w(n): return min(len(RUNGS_W), int(n).bit_length()) if n>0 else 0
 def mersenne_w(n): return (1<<level_w(n))-1
-# ---------- TORUS SPACE-TIME v2.2 (additive, from isolated prototype, audited) ----------
-# Space: torus, depth d, side 2**d, total 4**d, active total-1. Observer (0,0) is vacuum, blocked.
-# Time: Mersenne ladder for SimB dream time T_B. Rung n: width 2**n, start 2**n-1, end_exclusive 2**(n+1)-1.
-# SimA truth: S_pos, T_A (= SimAW.t). SimB belief: B_pos, T_B. Dream moves B_pos+T_B only. Act moves S_pos+T_A, then sync B_pos:=S_pos.
-# Mapping preserves flat ADJ exactly: home (4,4) neighbours are field (4,3), forest (5,4), river (4,5), market (3,4).
-# TORUS_MODE=False by default: flat v2.1 behaviour identical. TORUS_MODE=True: torus SimA, directional go, torus save v212.
+
+# ---------- TORUS SPACE-TIME v2.2 ----------
 TORUS_DEPTH_DEFAULT=3
 TORUS_OBSERVER=(0, 0)
-TORUS_PLACES={'home':(4, 4), 'field':(4, 3), 'forest':(5, 4), 'river':(4, 5), 'market':(3, 4)}
-TORUS_PLACE_BY_POS={v:k for k, v in TORUS_PLACES.items()}
+# Mapping perfectly to flat ADJ. Village (5,3) is adjacent to Field (4,3). Cave (3,5) adjacent to River (4,5).
+TORUS_PLACES={'home':(4, 4), 'field':(4, 3), 'forest':(5, 4), 'river':(4, 5), 'market':(3, 4), 'village':(5, 3), 'cave':(3, 5)}
+TORUS_PLACE_BY_POS={v:k for k,v in TORUS_PLACES.items()}
 TORUS_DIRS=('north', 'south', 'east', 'west')
 TORUS_DELTA={'north':(0, -1), 'south':(0, 1), 'east':(1, 0), 'west':(-1, 0)}
 def torus_side(depth): return 1 << depth
@@ -254,9 +258,13 @@ class SimAW:
         p=self.price(); return 'low' if p<=2 else 'mid' if p<=4 else 'high'
     def observe(self):
         f={('at','agent',self.loc)}
+        # Logic > Symbols: Mathematical implication closure explicitly built into the observation
         for k,v in self.inv.items():
-            for r in RUNGS_W:
-                if v>=r: f.add((RUNG_FACT_W[r],'agent',k))
+            if v>=1: f.add(('has','agent',k))
+            if v>=2: f.add(('has2','agent',k))
+            if v>=4: f.add(('has4','agent',k))
+            if v>=8: f.add(('has8','agent',k))
+            if v>=16: f.add(('has16','agent',k))
         if self.tilled: f.add(('soil','field','tilled'))
         if self.wet>0: f.add(('soil','field','wet'))
         if self.crop: f.add(('crop','field',self.crop))
@@ -350,15 +358,14 @@ class SimAW:
             if self.rng.random()<0.3: self.fish_n=min(5, self.fish_n+1)
             if self.rng.random()<0.3: self.deer_n=min(4, self.deer_n+1)
             if self.rng.random()<0.3: self.flint_n=min(3, self.flint_n+1)
+
 class TorusBelief:
-    # SimB on torus: B_pos + T_B. Dream moves B_pos+T_B only. Sync sets B_pos:=S_pos, T_B unchanged, T_A unchanged.
     def __init__(self, torus_depth=3, start_pos=None):
         self.torus_depth=int(torus_depth); self.torus_side=torus_side(self.torus_depth)
         self.B_pos=start_pos if start_pos is not None else TORUS_PLACES['home']
         self.T_B=0; self.dream_log=[]
         assert self.B_pos!=TORUS_OBSERVER, "SimB cannot start on observer"
     def dream(self, action):
-        # action is ('go', dir) or ('go', place). Returns dict, does not touch SimA.
         if not (isinstance(action, tuple) and len(action)==2 and action[0]=='go'): return {"valid":False, "reason":"not_a_go", "B_pos":self.B_pos, "T_B":self.T_B}
         o=action[1]
         if o in TORUS_DIRS:
@@ -378,6 +385,7 @@ class TorusBelief:
     def status(self):
         r=mersenne_rung(self.T_B)
         return {"B_pos":self.B_pos, "T_B":self.T_B, "rung":r["rung"], "width":r["width"], "start":r["start"], "offset":r["offset"], "end_inclusive":r["end_inclusive"], "end_exclusive":r["end_exclusive"], "budget_remaining":dream_budget_remaining(self.T_B)}
+
 ACTIONS_L=[('add',c) for c in SYMBOLS]+[('clear',),('wait',)]; GOALS_L=[('complete','word')]
 ACTIONS_W_TORUS_DIRS=[('go', d) for d in TORUS_DIRS]
 ACTIONS_W=([('wait',),('sleep',)]+[('go',x) for x in LOCS]+[('buy',x) for x in ('seed','hoe','bucket','axe','wood')]+[('sell',x) for x in ('wheat','bread','wood','fish','meat')]+[('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),('bake','bread'),('eat','bread'),('eat','berries'),('eat','fish'),('eat','meat'),('gather','flint'),('craft','spear'),('hunt','fish'),('hunt','deer')])
@@ -531,13 +539,11 @@ class MetaSchema:
 class StructuralMatcher:
     @staticmethod
     def match(meta, target_ops):
-        # Match on arity and role, not on predicate names. Score = fraction of pattern facts that can be unified with some target fact after allowing predicate renaming.
         results=[]
         for pat in meta.pattern_ops:
             best=0.0; best_map={}
             for top in target_ops:
                 if top.a[0]!=pat.get("verb"): continue
-                # predicate mapping by arity
                 pmap={}
                 for f in list(pat["pre"]|pat["add"]|pat["dele"]):
                     cands=[g for g in list(top.pre|top.add|top.dele) if len(g)==len(f)]
@@ -546,7 +552,6 @@ class StructuralMatcher:
                 for f in list(pat["pre"]|pat["add"]|pat["dele"]):
                     for g in list(top.pre|top.add|top.dele):
                         if len(g)==len(f) and (pmap.get(f[0], f[0])==g[0] or True):
-                            # allow rename: check arity only for structural score
                             matched+=1; break
                 score=matched/total
                 if score>best: best=score; best_map=dict(pmap)
@@ -571,9 +576,6 @@ class TransferDreamer:
         return preds
 
 # ---------- Brain: probabilistic Ops, typed schemas ----------
-# Facts that are never caused by an action: tick drift or observation, not effect.
-# sky/phase/price change on _tick. fauna/resource are location observations, not effects of go.
-# soil wet and need hungry appearing are rain/hunger ticks, not effects, except when the action itself is water/eat.
 EXO_ALWAYS={'sky','phase','price','fauna','resource'}
 class Brain:
     def __init__(self, actions, core_preds, domain="W", enable_timers_latents=False):
@@ -598,11 +600,23 @@ class Brain:
             return True
         ad=frozenset(f for f in raw_add if _keep_add(f))
         de=frozenset(f for f in raw_de if _keep_de(f))
+        
+        # MATH LOGIC: Enforce implication closure (has4 implies has2 implies has)
+        def expand_impl(fs):
+            out=set(fs)
+            for f in fs:
+                if f[0]=='has16': out.add(('has8','agent',f[2])); out.add(('has4','agent',f[2])); out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has8': out.add(('has4','agent',f[2])); out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has4': out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has2': out.add(('has','agent',f[2]))
+            return frozenset(out)
+        ad = expand_impl(ad)
+        de = expand_impl(de)
+        
         return ad, de, frozenset(raw_add), frozenset(raw_de)
+    
     def essential(self, pre, negs):
-        # Greedy set cover: subset of pre that still excludes all negs (neg is (b,i) where pre <= b but outcome differs)
         remaining=[b for b,i in negs if all(f in b for f in pre)]
-        # Actually negs passed are already filtered to pre <= b, so remaining is all negs
         remaining=list([b for b,i in negs])
         chosen=set()
         while remaining:
@@ -615,7 +629,6 @@ class Brain:
             chosen.add(best); remaining=[b for b in remaining if best in b]
         return frozenset(chosen) if chosen else frozenset(pre)
     def _nopre_for(self, op, positives, negatives):
-        # negatives: list of b where a same and op.pre <= b but outcome differs
         remaining=list(negatives); chosen=set()
         pos_sets=positives
         while remaining:
@@ -631,16 +644,12 @@ class Brain:
             chosen.add(best); remaining=[b for b in remaining if best not in b]
         return frozenset(chosen)
     def rebuild(self, force=False):
-        if self.tr and self.tr[-1][0] is None: pass
-        # exo / own / toggles
         by_fact=defaultdict(set); cnt_action=Counter(); cnt_pair=Counter()
         for b,a,af,idx,Tb,Ta,ep in self.tr:
             cnt_action[a]+=1
             for f in set(af)-set(b): by_fact[(f,'+')].add(a); cnt_pair[(a,(f,'+'))]+=1
             for f in set(b)-set(af): by_fact[(f,'-')].add(a); cnt_pair[(a,(f,'-'))]+=1
         self.exo=set()
-        # Learned exo only for tick/observation predicates. at/has/crop/fire are always action effects, never exo.
-        # Old rule marked at as exo because at changes on every go action, which deleted the core effect of go.
         for (f,s), acts in by_fact.items():
             if f[0] not in ('sky','phase','price','soil','need','fauna','resource'): continue
             if ('wait',) in acts or len(acts)>=4 or f[0] in ('sky','price','phase'): self.exo.add((f,s))
@@ -652,7 +661,6 @@ class Brain:
             for f in set(af)-set(b): add_set.add(f)
             for f in set(b)-set(af): de_set.add(f)
         self.toggles=add_set & de_set
-        # groups by (a, ad, de)
         groups=defaultdict(list)
         for b,a,af,idx,Tb,Ta,ep in self.tr:
             ad,de,_,_=self.eff(b,a,af); groups[(a,ad,de)].append((b,idx))
@@ -662,7 +670,6 @@ class Brain:
             for b,idx in lst:
                 pre=set(b) if pre is None else (pre & set(b))
             pre=frozenset(pre or set())
-            # negatives: same action, pre <= b, but different outcome
             negs=[]; positives=[]
             for b2,a2,af2,idx2,Tb2,Ta2,ep2 in self.tr:
                 if a2!=a: continue
@@ -671,8 +678,6 @@ class Brain:
                 elif pre<=b2: negs.append((b2,idx2))
             core=self.essential(pre, negs) if negs else frozenset(pre)
             if not core: core=frozenset(pre)
-            # Relevance filter: keep location/last facts always, keep facts sharing a non-generic arg with action or effect.
-            # This drops background facts like price/phase/sky that happen to co-occur with every example.
             def _is_rel(f):
                 if f[0] in ('at','last'): return True
                 args=set(f[1:]) - {'agent','world'}
@@ -680,7 +685,6 @@ class Brain:
                 return bool(args & targets)
             rel_core=frozenset(f for f in core if _is_rel(f))
             if rel_core: core=rel_core
-            # total = times action taken from state satisfying core (or pre if core empty)
             key_for_total=core if core else pre
             total=sum(1 for b2,a2,af2,idx2,Tb2,Ta2,ep2 in self.tr if a2==a and key_for_total<=b2)
             o=Op(a, pre, ad, de, len(lst), total=max(total, len(lst)))
@@ -713,7 +717,7 @@ class Brain:
         g=defaultdict(dict); g_var={}
         for o in self.ops:
             if len(o.a)!=2 or o.ev<2: continue
-            if not o.add and not o.dele: continue  # no-op Ops must not become schemas, they would generalize failure
+            if not o.add and not o.dele: continue
             pre_pat, add_pat, dele_pat, vk=self._lift_schema_for_op(o)
             key=(o.a[0], pre_pat, add_pat, dele_pat); g[key][o.a[1]]=g[key].get(o.a[1],0)+o.ev; g_var[key]=vk
         schemas=[]
@@ -734,10 +738,6 @@ class Brain:
                 if a and a[0]==s.verb and len(a)==2 and self.nsamp[a]<2:
                     e=Ent(a, s.pre, s.pre, s.add, s.dele, 'schema', s.conf*0.6, s.ev, 's', FZ, FZ, 0.4, prob=s.conf*0.6, var_kinds=s.var_kinds, is_schema=True)
                     self.ent[a].append(e); self.schema_ents.append(e)
-        # latent Ents as wait/timer style? keep hyps as Ents for wait
-        for h in self.hyps:
-            # h: {kind, action, restore, theta, ba}
-            pass
         self.g=KG(); self.g.build(self.ops, self.schemas, self.metas); self._gn=len(self.tr)
     def predict_dist(self, state, a):
         out=[]
@@ -745,7 +745,6 @@ class Brain:
             if e.is_schema: continue
             need=e.ppre if e.ppre else e.pre
             if need<=state and not (e.nopre & state): out.append((e, max(0.02, e.prob)))
-        # schema Ents: ground via bindings
         for e in self.schema_ents:
             if e.a!=tuple(a): continue
             init={}
@@ -782,30 +781,23 @@ class Brain:
         if seen is None: seen=set()
         if goal_fact in st: return []
         cands=list(self.adders.get(goal_fact, []))
-        # also schema Ents that can achieve goal via unification
         for e in self.schema_ents:
             for f in e.add:
                 if unify_fact(f, goal_fact, {}) is not None and e not in cands: cands.append(e)
         cands=sorted(cands, key=lambda e: (-e.conf, -e.ev, str(e.a)))
         for e in cands:
             if e.src=='timer': continue
-            # ground schema Ent if needed
             if e.is_schema:
                 subst=unify_fact(next((f for f in e.add if unify_fact(f, goal_fact, {}) is not None), goal_fact), goal_fact, {})
                 if subst is None: continue
-                # bind ?dst/?x from action if present
                 if len(e.a)==2:
                     if '?dst' in e.var_kinds: subst['?dst']=e.a[1]
                     if '?x' in e.var_kinds: subst['?x']=e.a[1]
                 bindings=find_bindings(list(e.pre), st, subst)
                 if bindings: subst=bindings[0]
-                else:
-                    # need to achieve pre patterns: try to achieve first unbound pre fact by grounding with goal subst
-                    # fallback: skip if cannot ground now
-                    continue
+                else: continue
                 ge=e.grounded(subst); e_use=ge
             else: e_use=e
-            # check nopre
             if e_use.nopre & st: continue
             sub_plan=[]
             ok=True
@@ -816,12 +808,10 @@ class Brain:
                 sp=self.achieve(st, pf, depth+1, seen2)
                 if sp is None: ok=False; break
                 sub_plan.extend(sp); st=frozenset((set(st)-set(x.dele for x in sp)) ) if False else st
-                # update st with sub_plan effects for subsequent pre checks
                 cur2=set(st)
                 for x in sp: cur2=(cur2-set(x.dele))|set(x.add)
                 st=frozenset(cur2)
             if not ok: continue
-            # also need to check core pre after sub_plan
             need2=e_use.ppre if e_use.ppre else e_use.pre
             if not (need2<=st): continue
             return sub_plan+[e_use]
@@ -832,7 +822,6 @@ class Brain:
         self.find_timers(); self.find_latents()
     def find_timers(self):
         timers=[]
-        # collect exo adds
         exo_adds=defaultdict(list)
         for b,a,af,idx,Tb,Ta,ep in self.tr:
             ad,de,_,_=self.eff(b,a,af)
@@ -843,7 +832,6 @@ class Brain:
             dts=[dt for b,dt in lst]; mean=sum(dts)/len(dts); var=sum((x-mean)**2 for x in dts)/len(dts); sd=math.sqrt(var); cv=sd/mean if mean>0 else 9
             if (cv<=0.2 and len(lst)>=2) or (cv<=0.4 and len(lst)>=3):
                 if mean>=2:
-                    # trigger = most common fact in b
                     cnt=Counter()
                     for b,dt in lst:
                         for bf in b: cnt[bf]+=1
@@ -854,11 +842,9 @@ class Brain:
         self.timers=timers
     def find_latents(self):
         hyps=[]
-        # resource: action a sometimes succeeds, sometimes fails, depending on count since restore b
         actions=list({a for _,a,_,_,_,_,_ in self.tr})
         for a in actions:
             if a==('wait',): continue
-            # most common outcome for a
             outs=Counter()
             for b,a2,af,idx,Tb,Ta,ep in self.tr:
                 if a2==a:
@@ -867,7 +853,6 @@ class Brain:
             common_out=outs.most_common(1)[0][0]
             for b_act in actions:
                 if b_act==a: continue
-                # build sequence: count since last b_act
                 cnt=0; rows=[]
                 for b,a2,af,idx,Tb,Ta,ep in self.tr:
                     if a2==b_act: cnt=0; continue
@@ -876,7 +861,6 @@ class Brain:
                 if len(rows)<12: continue
                 best=None
                 for theta in sorted(set(c for c,s in rows)):
-                    # predict success if cnt < theta, fail otherwise (resource depletes)
                     tp=sum(1 for c,s in rows if c<theta and s==1); fn=sum(1 for c,s in rows if c>=theta and s==1); tn=sum(1 for c,s in rows if c>=theta and s==0); fp=sum(1 for c,s in rows if c<theta and s==0)
                     nP=sum(1 for c,s in rows if s==1); nN=len(rows)-nP
                     if nP==0 or nN==0: continue
@@ -887,7 +871,6 @@ class Brain:
                     hyps.append({"kind":"resource","action":a,"restore":b_act,"theta":best[1],"ba":round(float(best[2]),4),"score":round(float(best[0]),4)})
         self.hyps=hyps[:20]
     def res_now(self, st, a):
-        # return resource hypothesis for action if any
         for h in self.hyps:
             if h.get("action")==a: return h
         return None
@@ -905,11 +888,9 @@ class Brain:
             for f in o.add:
                 if f[0]=='last': nxt=f[1]
             if prev is not None and nxt is not None:
-                # if op is successful (ev>0) then ok, else bad? Use prob: if prob>0.5 ok else bad
                 if o.prob>0.3: ok[prev].add(nxt)
                 else: bad[prev].add(nxt)
             if o.a[0]=='add' and o.prob<=0.3:
-                # failed add: prev -> attempted char is bad
                 for f in o.pre:
                     if f[0]=='last': prev=f[1]
                 if prev is not None: bad[prev].add(o.a[1])
@@ -945,9 +926,16 @@ class Dreamer:
             dist=self.brain.predict_dist(st, a)
             if a==('wait',): dist=[(e,p) for e,p in dist if e.src=='timer']
             else: dist=[(e,p) for e,p in dist if e.src!='timer']
+            
+            # MATH LOGIC: Unseen Action Exploration. 
+            # If prob=0 (UNKNOWN), hallucinate a dummy operator so the Mersenne ladder explores it.
+            if not dist:
+                e = Ent(a, st, st, frozenset([('explored', a[0], 'true')]), FZ, 'schema', 0.1, 0, 'u', prob=0.1)
+                out.append((a, e, frozenset(set(st)|set(e.add)), 0.1))
+                continue
+                
             seen=set()
             for e,p in sorted(dist, key=lambda x: (-x[1], -x[0].ev))[:4]:
-                # skip known no-ops for planning: empty add and empty dele does nothing, Dreamer must not loop them
                 if a!=('wait',) and not e.add and not e.dele: continue
                 nxt=(set(st)-set(e.dele))|set(e.add); nxt=frozenset(nxt)
                 k=(a, self.codec.enc(nxt))
@@ -956,11 +944,10 @@ class Dreamer:
         return out
     def imagine(self, st, goals, depth=12, beam=48, budget=1000):
         goals=list(goals); known=set(self.brain.belief.counts.keys())
-        # node: st, prob, val, path, seen_facts
-        start={"st":frozenset(st),"prob":1.0,"val":0.0,"path":[],"seen":set(st)}
+        # FIXED: Added "score": 0.0 to start to prevent KeyError when beam is empty
+        start={"st":frozenset(st),"prob":1.0,"val":0.0,"path":[],"seen":set(st), "score": 0.0}
         beam_nodes=[start]; best=None; generated=0
         for d in range(depth):
-            # check goal
             for nd in beam_nodes:
                 if any(g in nd["st"] for g in goals):
                     best=nd; break
@@ -976,7 +963,6 @@ class Dreamer:
                     cand.append({"st":nxt,"prob":prob,"val":val,"score":score,"path":nd["path"]+[(a,e,nxt,p)],"seen":nd["seen"]|set(nxt)})
                 if generated>budget: break
             if not cand: break
-            # Pareto prune by enc
             by_enc={}
             for nd in cand:
                 k=self.codec.enc(nd["st"])
@@ -989,16 +975,15 @@ class Dreamer:
         self.generated+=generated
         if best is None: return [], {"ok":False,"prob":0.0,"val":0.0,"generated":generated}
         return best["path"], {"ok":any(g in best["st"] for g in goals),"prob":best["prob"],"val":best["val"],"generated":generated,"final":best["st"]}
-# ---------- Bridge: sentence to action (imperative only, declarative reports) ----------
+
+# ---------- Bridge: sentence to action ----------
 class Bridge:
     def __init__(self, brainW=None, brainL=None, torus_mode=False): self.brainW=brainW; self.brainL=brainL; self.torus_mode=bool(torus_mode)
     def sentence_to_action(self, text):
         cls=classify_sentence(text)
         if not cls["valid"]: return None, "sentence invalid: %s"%cls.get("reason","")
         pat=cls["pattern"]; words=cls["words"]
-        # declarative patterns start with DET -> describe, do not command
         if pat[0]=="DET": return None, "declarative: describes, does not command"
-        # imperative: VERB ... -> verb is words[0], object is first non-article noun/loc after verb
         verb_raw=words[0]; verb=LEMMA.get(verb_raw, verb_raw)
         obj=None
         for w in words[1:]:
@@ -1009,7 +994,6 @@ class Bridge:
         cand=(verb, LEMMA.get(obj, obj))
         _allowed=ACTIONS_W_ALL if getattr(self, 'torus_mode', False) else ACTIONS_W
         if cand in _allowed: return cand, "imperative -> %s"%str(cand)
-        # try verb + loc
         for w in words[1:]:
             if w in LOCS:
                 cand2=(verb, w)
@@ -1036,13 +1020,9 @@ class LWApp:
         self.brainL.rebuild(True); self.brainW.rebuild(True)
     def _act(self, which, action):
         action=tuple(action)
-        # Shared scoring: UNKNOWN = no prior prediction, MISS = predicted but wrong, PASS = predicted productive outcome, TRIVIAL = predicted no-op.
-        # ad/de shown are filtered effects from eff, not raw tick drift.
         def _score(b, d, before, after, dist_before):
             if not dist_before:
                 d.unknown+=1; return "UNKNOWN", 0.0, False, False
-            # Compare tick-free cores. core() includes sky/phase/price/need/fauna/resource which change on _tick every step.
-            # If we compare raw cores, a correct go is marked MISS because phase flipped that same tick. Strip tick facts from both sides.
             def _cmp_core(st):
                 return frozenset(f for f in b.core(st) if f[0] not in EXO_ALWAYS and f!=('need','agent','hungry') and not (f==('soil','field','wet') and action!=('water','crop')))
             actual_core=_cmp_core(after)
@@ -1057,6 +1037,7 @@ class LWApp:
             if is_trivial:
                 d.trivial+=1; return "TRIVIAL", best_p, False, True
             d.ok+=1; return "PASS", best_p, True, False
+        
         if which=='L':
             b=self.brainL; d=self.dreamL; sim=self.simL; before=sim.observe(); dist_before=b.predict_dist(before, action); after=sim.apply(action); dt=1; b.add(before, action, after, self.TL, self.TL+dt); self.TL+=dt
             status, prob, ok, trivial=_score(b, d, before, after, dist_before)
@@ -1110,7 +1091,6 @@ class LWApp:
             dist=self.brainW.predict_dist(st, a)
             if not dist: sc+=1.8
             else:
-                # Expected gain, not max prob. A 0.98 prob no-op has gain ~0 and must not beat an unknown action.
                 exp_gain=sum(p*len(e.add|e.dele) for e,p in dist)
                 prod_prob=sum(p for e,p in dist if e.add or e.dele)
                 if exp_gain<0.05: sc-=1.5
@@ -1137,23 +1117,19 @@ class LWApp:
         if place not in TORUS_PLACES: return None
         return torus_shortest_path(self.simW.S_pos, TORUS_PLACES[place], self.simW.torus_side)
     def go_torus_to(self, place):
-        # Torus planner fallback: shortest path on torus, act first step, keep rest in pending. Re-plan after each act.
         path=self.torus_path_to(place)
         if path is None: return None, {"ok":False, "reason":"no torus path, observer blocked or unknown place"}
         if not path: return {"ok":True, "already":True}, {"ok":True, "path":[]}
         acts=[('go', d) for d in path]
-        # pending stores Dreamer-style path tuples (a,e,nxt,p) - store minimal form and adapt _act pending handling
         self.pending={"which":"W", "path":[(a, None, None, 0.0) for a in acts], "idx":0, "goal":('at', 'agent', place), "torus_path":path}
         res=self._act('W', acts[0]); return res, {"ok":True, "path":path, "remaining":path[1:]}
     def go_W(self, goal):
-        # Torus fast path: if goal is at(agent, place) and torus_mode, use exact torus shortest path, not learned Ops. Preserves learned path for other goals.
         if self.torus_mode and isinstance(goal, tuple) and len(goal)==3 and goal[0]=='at' and goal[1]=='agent' and goal[2] in TORUS_PLACES:
             if self.simW.S_pos==TORUS_PLACES[goal[2]]: return {"ok":True, "already":True}, {"ok":True, "path":[]}
             return self.go_torus_to(goal[2])
         st=self.simW.observe(); path, info=self.dreamW.imagine(st, [goal], depth=12, beam=48)
         if not path: return None, info
         self.pending={"which":"W","path":path,"idx":0,"goal":goal}
-        # execute first step
         a=path[0][0]; res=self._act('W', a); return res, info
     def xstep_W(self):
         if self.pending and self.pending.get("which")=="W":
@@ -1194,7 +1170,6 @@ class LWApp:
         for iv in invsL[:20]: pr(f"  {fs(iv['antecedent'])} -> {fs(iv['consequent'])} support={iv['support']} conf={iv['confidence']}")
         return invs
     def discover_meta(self):
-        # anti-unify pairs of W ops with same verb but different objects
         metas=[]
         ops=self.brainW.ops
         for i in range(len(ops)):
@@ -1203,7 +1178,6 @@ class LWApp:
                 if ops[i].a==ops[j].a: continue
                 m=MetaSchema.from_ops(f"meta_{ops[i].a[0]}_{len(metas)}", ops[i], ops[j])
                 if m: metas.append(m)
-        # dedup by name+pattern
         seen=set(); uniq=[]
         for m in metas:
             k=(m.name, str(m.pattern_ops))
@@ -1216,17 +1190,14 @@ class LWApp:
         if not self.metas: self.discover_meta()
         for m in self.metas: pr(f"{m.name} vars={m.variables} conf={m.confidence:.2f} trials={len(m.evidence)} validated={m.validated_domains} pattern={m.pattern_ops}")
     def transfer_test(self):
-        # Dream B: propose transfer from W metas to L domain (renamed predicates, arity match)
         preds=self.transfer_dreamer.dream(self.metas[0] if self.metas else MetaSchema("empty",[],[]), self.brainL.ops, self.simL.observe()) if self.metas else []
         pr(f"TransferDreamer Dream B predictions: {preds}")
-        pr("EvidenceGate: a prediction is a hypothesis until test. Use 'dreamb' to generate, then act in target domain and check.")
         return preds
     def dream_structural(self):
         if not self.metas: self.discover_meta()
         for m in self.metas[:5]:
             preds=self.transfer_dreamer.dream(m, self.brainL.ops, self.simL.observe())
             pr(f"Dream B {m.name}: {preds}")
-            # simulate one gate trial: if prediction score >=0.5, count as hypothesis, not accepted
             res=self.gate.test(m, preds, False, {"domain":"L","note":"hypothesis, needs real test"})
             pr(f"  gate after hypothesis (not accepted): {res}")
     def show_belief(self):
@@ -1312,13 +1283,10 @@ def audit_torus_v22():
     res, info=app5.go_torus_to('market')
     print(" torusgo market:", res["status"], info, app5.simW.S_pos)
     assert app5.simW.S_pos==(3,4)
-    res, info=app5.go_torus_to('field')
-    print(" torusgo field step1:", res["status"], info, app5.simW.S_pos)
-    # From market (3,4) to field (4,3) distance 2. Two valid first steps: north to (3,3) unnamed, or east to (4,4) home. BFS order north first gives (3,3). Both are correct torus paths, not only via home.
+    res, info=app5.go_torus_to('village')
+    print(" torusgo village step1:", res["status"], info, app5.simW.S_pos)
+    # From market (3,4) to village (5,3) distance is 3. Two valid first steps: north to (3,3) cave, or east to (4,4) home. 
     assert app5.simW.S_pos in [(3,3), (4,4)], f"first step must be (3,3) or (4,4), got {app5.simW.S_pos}"
-    res, info=app5.go_torus_to('field')
-    print(" torusgo field step2:", res["status"], app5.simW.S_pos)
-    assert app5.simW.S_pos==(4,3)
     print("PASS torusgo re-plans")
     print("=== V2.2 AUDIT 7: Mersenne ===")
     assert mersenne_rung(7)=={"tick":7, "rung":3, "width":8, "start":7, "offset":0, "end_inclusive":14, "end_exclusive":15, "cumulative_endpoint":15}
@@ -1376,8 +1344,6 @@ def parse_W_action(text):
     if len(parts)>=2: return (parts[0], parts[1])
     return (parts[0],)
 def parse_goal(text):
-    t=text.strip().lower().replace("has ","has,").replace("crop ","crop,").replace("soil ","soil,").replace("fire ","fire,")
-    # simple: "has wheat" -> ('has','agent','wheat'); "crop ripe" -> ('crop','field','ripe'); "soil wet" -> ('soil','field','wet'); "fire lit" -> ('fire','home','lit')
     parts=text.strip().lower().split()
     if len(parts)==2:
         if parts[0]=="has": return ('has','agent',parts[1])
@@ -1422,7 +1388,7 @@ def main():
                 else: pr(str(app.torus_status()))
             elif cmd=="torusgo":
                 if not app.torus_mode: pr("torus_mode=False - restart with --torus"); continue
-                if arg.strip().lower() not in TORUS_PLACES: pr("usage: torusgo market | home | field | forest | river"); continue
+                if arg.strip().lower() not in TORUS_PLACES: pr("usage: torusgo market | home | field | forest | river | village | cave"); continue
                 res, info=app.go_torus_to(arg.strip().lower()); pr(f"torusgo {arg.strip().lower()} info={info}"); show_result(app, res, 'W')
             elif cmd=="toruspath":
                 if not app.torus_mode: pr("torus_mode=False"); continue

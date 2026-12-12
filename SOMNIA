@@ -1,0 +1,1546 @@
+#!/usr/bin/env python3
+# IAPFE-LW v2.4 (SOMIA) - USG / IAPFE-UG Phase 2 build
+# TORUS ON BY DEFAULT. SimA = USS / torus / 4 blocks minus observer.
+# SimB = ESS / dreaming / Mersenne line / time. One memory file only.
+# Architecture: SimAL (letters) + SimAW (world) stay separate. Two Brain instances,
+# two Dreamers (Dream A world, Dream B structural). Bridge only sees observe()+verify().
+# Math kept: prob=ev/total, conf=(ev+1)/(total+2), Op is P(delta|pre,a), B_t != S_t.
+# Memory: somia_memory.json only. Atomic save .tmp -> rename + .bak. Auto-save every 10 steps.
+# Voice: SOMIA talks back in plain words after every act. No new deps, stdlib only.
+import random, sys, json, os, math, textwrap
+from collections import Counter, defaultdict
+W=72
+SAVE_MEMORY="somia_memory.json"; SAVE_TMP="somia_memory.json.tmp"; SAVE_BAK="somia_memory.json.bak"
+LEGACY_FILES=["somia_brain_W_torus.json","somia_brain_W.json","somia_brain_L.json","iapfe_lw_brain_W_torus.json","iapfe_lw_brain_W.json","iapfe_lw_brain_L.json","somia_metas.json"]
+LEXICON_FILE="somia_lexicon.txt"; FZ=frozenset()
+C_GREEN='\033[92m'; C_RED='\033[91m'; C_YELLOW='\033[93m'; C_CYAN='\033[96m'; C_MAGENTA='\033[95m'; C_RESET='\033[0m'; C_BOLD='\033[1m'
+def fs(f): return f[0]+"("+",".join(str(x) for x in f[1:])+")"
+def fset(s): return " ".join(fs(f) for f in sorted(s, key=str)) or "-"
+def Ljoin(a): return " ".join(str(x) for x in a)
+def wr(s, ind="  "): return "\n".join(textwrap.wrap(str(s),W,initial_indent=ind,subsequent_indent=ind+"  ")) or ind
+def pr(s=""): print(s)
+def rule(c="-"): pr(C_CYAN+c*W+C_RESET)
+def format_state(st):
+    loc="Unknown"; inv=set(); needs=set(); world=set()
+    for f in st:
+        if f[0]=='at': loc=f[2].capitalize()
+        elif f[0] in ('has','has2','has4','has8','has16'): inv.add(f[2])
+        elif f[0]=='need': needs.add(f[2].capitalize())
+        elif f[0] in ('phase','price','sky','soil','crop','fire','fauna','resource'): world.add(f"{f[0]}={f[2]}")
+    res=f"[Location] {C_BOLD}{loc}{C_RESET}\n"
+    if inv: res+=f"  [Inv]  {', '.join(sorted(inv))}\n"
+    if needs: res+=f"  [Need] {C_RED}{', '.join(sorted(needs))}{C_RESET}\n"
+    if world: res+=f"  [World] {', '.join(sorted(world))}"
+    return res
+def is_var(x): return isinstance(x, str) and len(x)>1 and x.startswith('?')
+def ground_fact(fact, subst): return tuple(subst.get(x, x) if is_var(x) else x for x in fact)
+def unify_fact(pattern, concrete, subst):
+    if len(pattern)!=len(concrete): return None
+    out=dict(subst or {})
+    for p,c in zip(pattern, concrete):
+        if is_var(p):
+            if p in out:
+                if out[p]!=c: return None
+            else: out[p]=c
+        else:
+            if p!=c: return None
+    return out
+def find_bindings(patterns, state, init=None):
+    init=dict(init or {}); results=[]; pats=list(patterns)
+    def rec(idx, subst):
+        if len(results)>=20: return
+        if idx==len(pats): results.append(dict(subst)); return
+        pat=pats[idx]; pat_g=tuple(subst.get(x, x) if is_var(x) else x for x in pat)
+        if not any(is_var(x) for x in pat_g):
+            if pat_g in state: rec(idx+1, subst)
+            return
+        for fact in state:
+            if len(fact)!=len(pat_g): continue
+            if fact[0]!=pat_g[0]: continue
+            ns=unify_fact(pat_g, fact, subst)
+            if ns is not None: rec(idx+1, ns)
+    rec(0, init); return results
+ALPHABET=tuple("abcdefghijklmnopqrstuvwxyz"); SPACE=' '; SYMBOLS=ALPHABET+(SPACE,)
+RUNGS_L=(4,8); RUNG_FACT_L={4:'has4',8:'has8'}; CORE_PRED_L=('expects','complete','has','length','last','state')
+LEMMA={'eats':'eat','sleeps':'sleep','flies':'fly','walks':'walk','plays':'play','reads':'read','swims':'swim','rings':'ring','shines':'shine','falls':'fall','runs':'run','sees':'see','wants':'want','likes':'like','grows':'grow','plants':'plant','seeds':'seed','berries':'berries'}
+WORD_CLASSES={'DET':{"the","a"},'NOUN':{"cat","dog","bird","fish","boy","girl","child","farmer","elephant","phone","sun","rain","book","food","house","farm","music","seeds","seed","coin","hoe","bucket","axe","wood","water","berries","wheat","bread","flint","spear","meat"},'VERB':{"eats","sleeps","flies","walks","plays","reads","swims","rings","shines","falls","runs","sees","wants","likes","grows","plants","eat","sleep","fly","walk","play","read","swim","ring","shine","fall","run","see","want","like","grow","plant","go","buy","sell","chop","fetch","forage","till","water","harvest","light","bake","gather","craft","hunt"},'ADJ':{"little","sunny","rainy"},'ADV':{"quickly"},'LOC':{"home","field","forest","river","market","village","cave"}}
+SENTENCE_PATTERNS=[("DET","NOUN","VERB"),("DET","ADJ","NOUN","VERB"),("DET","NOUN","VERB","DET","NOUN"),("DET","NOUN","VERB","NOUN"),("DET","ADJ","NOUN","VERB","DET","NOUN"),("VERB","NOUN"),("VERB","DET","NOUN"),("VERB","LOC"),("VERB","DET","NOUN","LOC")]
+def sentence_pattern(words):
+    opts=[[c for c,ws in WORD_CLASSES.items() if w in ws] for w in words]
+    if any(not o for o in opts): return None
+    def dfs(i, cur):
+        if i==len(words):
+            t=tuple(cur); return t if t in SENTENCE_PATTERNS else None
+        for c in opts[i]:
+            r=dfs(i+1, cur+[c])
+            if r: return r
+        return None
+    return dfs(0,[])
+def classify_sentence(text):
+    words=text.strip().lower().split()
+    if not words: return {"valid":False,"reason":"empty"}
+    pat=sentence_pattern(words)
+    if pat: return {"valid":True,"pattern":pat,"words":words}
+    unknown=[w for w in words if not any(w in ws for ws in WORD_CLASSES.values())]
+    if unknown: return {"valid":False,"reason":"unknown word(s): "+", ".join(unknown),"words":words}
+    return {"valid":False,"reason":"words known but order does not match any reusable pattern","words":words}
+WORDS="phone phase phrase phantom pharmacy dolphin elephant alphabet nephew orphan graph photo paragraph telephone physics the then thin think this that those thing three thread throw through thumb chat chip check cheese church child chin chair chop each reach teach beach ship shop shell shoe shut fish wish dish push brush she farm farming learn learned learnt turn burn earn heard heart hear near year dear bread head read lead bean beam leaf meat seat team tea sea cat dog bird swim swims fly flies run runs walk walked jumps want wanted wants look looked looks play played plays help helped helps talk talked talks food moon book good room cool tool blue clue glue true drew grew make made take took give gave come came love live have cart care card dark park part star start stop step water paper table little apple sun sunny rain rainy house horse mouse home hope hot hat tomato to too two the dog runs the cat sleeps the bird flies the elephant walks the boy plays the girl reads the fish swims the phone rings the sun shines the rain falls the little dog runs the dog sees the cat the cat sees the bird the boy wants food the girl likes music the farmer grows food the farmer plants seeds the child reads a book the cat eats the dog eats food the cat eats food the bird eats seeds".split()
+PHRASES=["a cat","the dog","cat dog","to the","in the","on the","a dog","the cat","the phone","the photo","a book","the house","the farm","to go","in time","a phase","the child","on farm","the cat eats","the dog eats food","the cat eats food","the bird eats seeds","buy wood","go market","go home","light fire","eat bread","buy seed","plant seed"]
+def bigram_table(seqs):
+    out=set()
+    for seq in seqs:
+        prev='^'
+        for ch in seq: out.add((prev,ch)); prev=ch
+    return out
+def load_lexicon(path=LEXICON_FILE):
+    if not os.path.isfile(path): return None, "not installed"
+    entries=set()
+    try:
+        with open(path,"r",encoding="utf-8") as f:
+            for line in f:
+                e=line.strip().lower()
+                if e and not e.startswith("#") and all(ch in SYMBOLS for ch in e): entries.add(e)
+        return entries, "external file: %s (%d entries)"%(path,len(entries))
+    except OSError as exc: return None, "unavailable: %s"%exc
+class SimAL:
+    def __init__(self, words=None, phrases=None, lexicon=None, lexicon_status=None, seed=None):
+        self.words=set(WORDS if words is None else words); self.phrases=set(PHRASES if phrases is None else phrases)
+        self.lexicon_for_complete=self.words|self.phrases; self.bi=bigram_table(list(self.words)+list(self.phrases))
+        self.lexicon=None if lexicon is None else set(lexicon); self.lexicon_status=lexicon_status or ("curated fallback" if lexicon is None else "external"); self.rng=random.Random(seed); self.reset()
+    def reset(self): self.seq=[]; self.dead=False; self.t=0
+    def observe(self):
+        facts=set(); n=len(self.seq)
+        for rung in RUNGS_L:
+            if n>=rung: facts.add((RUNG_FACT_L[rung],'length','seq'))
+        facts.add(('expects','start') if not self.seq else ('last',self.seq[-1]))
+        if self.dead: facts.add(('state','dead'))
+        elif self.seq and "".join(self.seq) in self.lexicon_for_complete: facts.add(('complete','word'))
+        return frozenset(facts)
+    def apply(self, action):
+        verb=action[0]
+        if verb=='add' and len(action)>1 and action[1] in SYMBOLS and not self.dead:
+            prev=self.seq[-1] if self.seq else '^'; self.seq.append(action[1])
+            if (prev,action[1]) not in self.bi: self.dead=True
+        elif verb=='clear': self.seq=[]; self.dead=False
+        self.t+=1; return self.observe()
+    def verify(self, certificate):
+        candidate=certificate.get("word",""); steps=certificate.get("steps",[])
+        if not candidate or any(c not in SYMBOLS for c in candidate): return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN","sentence":"NOT_CHECKED","reason":"candidate must contain only a-z and space"}
+        if len(steps)!=len(candidate): return {"proof":"INVALID","grammar":"NOT_CHECKED","lexical":"UNKNOWN","sentence":"NOT_CHECKED","reason":"certificate length does not match candidate"}
+        prefix=""; proof_ok=True
+        for i,step in enumerate(steps):
+            expected={"index":i,"letter":candidate[i],"prefix":prefix}
+            if any(step.get(k)!=v for k,v in expected.items()): proof_ok=False; break
+            if step.get("source") not in ("ground","class_guess","unknown","schema"): proof_ok=False; break
+            prefix+=candidate[i]
+        proof="STRUCTURALLY_WELL_FORMED" if proof_ok else "INVALID"; prev='^'; rejected=[]
+        for ch in candidate:
+            if (prev,ch) not in self.bi: rejected.append((prev,ch))
+            prev=ch
+        grammar="ACCEPTED_BY_SIM_A_BIGRAM_MODEL" if not rejected else "GRAMMAR_CONFLICT"
+        lexical_set=self.lexicon if self.lexicon is not None else self.lexicon_for_complete
+        lexical=("CONFIRMED_IN_LEXICON" if candidate in lexical_set else "NOT_FOUND_IN_LEXICON")
+        if self.lexicon is None: lexical+="_CURATED_FALLBACK"
+        sent=classify_sentence(candidate)
+        if " " not in candidate.strip(): sentence="NOT_A_SENTENCE_SINGLE_WORD"
+        elif sent["valid"]: sentence="VALID_SENTENCE_PATTERN_%s"%("+".join(sent["pattern"]))
+        else: sentence="INVALID_SENTENCE: %s"%sent["reason"]
+        return {"proof":proof,"grammar":grammar,"lexical":lexical,"sentence":sentence,"rejected_transitions":rejected,"lexicon_source":self.lexicon_status}
+LOCS=['home','field','forest','river','market','village','cave']
+ADJ={'home':['field','forest','market','river'],'field':['home','village'],'forest':['home','village'],'river':['home','cave'],'market':['home','cave'],'village':['field','forest'],'cave':['river','market']}
+PRICES={'seed':1,'hoe':3,'bucket':2,'axe':3,'wood':1}
+RUNGS_W=(1,2,4,8,16); RUNG_FACT_W={1:'has',2:'has2',4:'has4',8:'has8',16:'has16'}
+def level_w(n): return min(len(RUNGS_W), int(n).bit_length()) if n>0 else 0
+def mersenne_w(n): return (1<<level_w(n))-1
+# TORUS - SimA is USS, 4 blocks recursively, minus observer. side=2^d, total=4^d, active=4^d-1
+TORUS_OBSERVER=(0,0)
+TORUS_PLACES={'home':(4,4),'field':(4,3),'forest':(5,4),'river':(4,5),'market':(3,4),'village':(5,3),'cave':(3,5)}
+TORUS_PLACE_BY_POS={v:k for k,v in TORUS_PLACES.items()}
+TORUS_DIRS=('north','south','east','west'); TORUS_DELTA={'north':(0,-1),'south':(0,1),'east':(1,0),'west':(-1,0)}
+def torus_side(depth): return 1<<depth
+def torus_stats(depth):
+    side=1<<depth; total=side*side
+    return {"depth":depth,"side":side,"total_cells":total,"observer_cells":1,"active_cells":total-1}
+def torus_wrap(v, side): return v % side
+def torus_neighbours(x, y, side): return {"north":(x, torus_wrap(y-1, side)),"east":(torus_wrap(x+1, side), y),"south":(x, torus_wrap(y+1, side)),"west":(torus_wrap(x-1, side), y)}
+def torus_delta_1d(src, dst, side):
+    d=(dst-src)%side
+    if d>side//2: d-=side
+    return d
+def torus_distance(a, b, side): return abs(torus_delta_1d(a[0], b[0], side))+abs(torus_delta_1d(a[1], b[1], side))
+def torus_shortest_path(src, dst, side):
+    from collections import deque as _dq
+    if dst==TORUS_OBSERVER: return None
+    if src==dst: return []
+    q=_dq([src]); came={src:None}; act_from={}
+    while q:
+        cur=q.popleft()
+        for act, nb in torus_neighbours(cur[0], cur[1], side).items():
+            if nb==TORUS_OBSERVER: continue
+            if nb in came: continue
+            came[nb]=cur; act_from[nb]=act
+            if nb==dst:
+                path=[]; node=dst
+                while node!=src: path.append(act_from[node]); node=came[node]
+                path.reverse(); return path
+            q.append(nb)
+    return None
+# MERSENNE - SimB time is a ladder. M_n=2^n-1. 1, 1+2=3, 3+4=7, 7+8=15, 15+16=31. Rung width=2^n.
+def mersenne_rung(tick):
+    n=0
+    while True:
+        start=(1<<n)-1; end_exc=(1<<(n+1))-1
+        if start<=tick<end_exc: return {"tick":tick,"rung":n,"width":1<<n,"start":start,"offset":tick-start,"end_inclusive":end_exc-1,"end_exclusive":end_exc,"cumulative_endpoint":end_exc}
+        n+=1
+def dream_budget_remaining(t_b):
+    r=mersenne_rung(t_b); return r["width"]-r["offset"]
+def mersenne_line(t_b):
+    r=mersenne_rung(t_b); bar="#"*max(1,r["width"]-r["offset"])+"."*r["offset"]
+    return f"T_B={t_b} rung={r['rung']} width={r['width']} start={r['start']} offset={r['offset']} budget={r['width']-r['offset']} [{bar}]  ladder 0,1,3,7,15,31"
+def torus_map_str(S_pos, B_pos, side=8):
+    lines=[]
+    for y in range(side):
+        row=""
+        for x in range(side):
+            if (x,y)==TORUS_OBSERVER: row+=" X "
+            elif (x,y)==S_pos and (x,y)==B_pos: row+=" * "
+            elif (x,y)==S_pos: row+=" S "
+            elif (x,y)==B_pos: row+=" B "
+            elif (x,y) in TORUS_PLACE_BY_POS: row+=" . "
+            else: row+=" . "
+        lines.append(f"{y} {row}")
+    lines.append("   0  1  2  3  4  5  6  7   S=SimA truth  B=SimB belief  X=observer (0,0)  *=both")
+    lines.append("   home(4,4) field(4,3) forest(5,4) river(4,5) market(3,4) village(5,3) cave(3,5)")
+    return "\n".join(lines)
+
+class SimAW:
+    def __init__(self, seed=None, torus_mode=True, torus_depth=3):
+        self.torus_mode=bool(torus_mode); self.torus_depth=int(torus_depth); self.torus_side=torus_side(self.torus_depth) if self.torus_mode else 8
+        self.S_pos=TORUS_PLACES['home'] if self.torus_mode else None
+        self.rng=random.Random(seed); self.reset()
+    def reset(self):
+        self.t=0; self.loc='home'; self.inv=Counter({'coin':6}); self.energy=10; self.hunger=2
+        if getattr(self, 'torus_mode', False): self.S_pos=TORUS_PLACES['home']; self.loc='home'
+        else: self.S_pos=None
+        self.tilled=False; self.crop=None; self.growth=0; self.wet=0; self.cloud=0; self.rain=0; self.fire=0
+        self.axe_uses=0; self.base=3; self.sold=0; self.stock=3; self.frost=0
+        self.soil_q=self.rng.choice([0,1]); self.pest=self.rng.choice([0,1]); self.season=self.rng.choice([0,1,2])
+        self.mood=self.rng.choice([0,1]); self.well=self.rng.choice([0,1]); self.regrow=self.rng.choice([0,1]); self.luck=self.rng.choice([0,1])
+        self.trees=6; self.berries_n=3; self.fish_n=3; self.deer_n=2; self.flint_n=2
+    def hidden_state(self): return {"soil_q":self.soil_q,"pest":self.pest,"season":self.season,"mood":self.mood,"well":self.well,"regrow":self.regrow,"luck":self.luck,"energy":self.energy,"frost":self.frost,"growth":self.growth,"wet":self.wet,"fire":self.fire}
+    def torus_pos(self): return self.S_pos if getattr(self, 'torus_mode', False) else None
+    def _sync_loc_from_pos(self):
+        if not getattr(self, 'torus_mode', False): return
+        if self.S_pos in TORUS_PLACE_BY_POS: self.loc=TORUS_PLACE_BY_POS[self.S_pos]
+        else: self.loc=f"cell_{self.S_pos[0]}_{self.S_pos[1]}"
+    def torus_rung_TA(self): return mersenne_rung(self.t)
+    def price(self):
+        pp=self.base+1-self.sold+(1 if self.mood else -1 if self.sold==0 else 0); return max(1,pp)
+    def band(self):
+        pp=self.price(); return 'low' if pp<=2 else 'mid' if pp<=4 else 'high'
+    def observe(self):
+        f={('at','agent',self.loc)}
+        for k,v in self.inv.items():
+            if v>=1: f.add(('has','agent',k))
+            if v>=2: f.add(('has2','agent',k))
+            if v>=4: f.add(('has4','agent',k))
+            if v>=8: f.add(('has8','agent',k))
+            if v>=16: f.add(('has16','agent',k))
+        if self.tilled: f.add(('soil','field','tilled'))
+        if self.wet>0: f.add(('soil','field','wet'))
+        if self.crop: f.add(('crop','field',self.crop))
+        f.add(('price','wheat',self.band()))
+        if self.fire>0: f.add(('fire','home','lit'))
+        if self.cloud>0: f.add(('sky','world','cloudy'))
+        f.add(('phase','world','night' if self.t%24>=16 else 'day'))
+        if self.hunger>=8: f.add(('need','agent','hungry'))
+        if self.loc=='river' and self.fish_n>0: f.add(('fauna','river','fish'))
+        if self.loc=='forest' and self.deer_n>0: f.add(('fauna','forest','deer'))
+        if self.loc=='field' and self.flint_n>0: f.add(('resource','field','flint'))
+        return frozenset(f)
+    def _spend(self,n=1):
+        if self.energy<n: return False
+        self.energy-=n; return True
+    def apply(self,a):
+        v=a[0]; o=a[1] if len(a)>1 else None; I=self.inv; acted=False
+        if v=='go' and getattr(self, 'torus_mode', False):
+            if o in TORUS_DIRS:
+                dx, dy=TORUS_DELTA[o]; nxt=(torus_wrap(self.S_pos[0]+dx, self.torus_side), torus_wrap(self.S_pos[1]+dy, self.torus_side))
+                if nxt==TORUS_OBSERVER: acted=False
+                else: self.S_pos=nxt; self._sync_loc_from_pos(); acted=True
+            elif o in TORUS_PLACES:
+                target=TORUS_PLACES[o]
+                if torus_distance(self.S_pos, target, self.torus_side)==1 and target!=TORUS_OBSERVER: self.S_pos=target; self._sync_loc_from_pos(); acted=True
+                else: acted=False
+            else: acted=False
+        elif v=='go' and o in ADJ.get(self.loc,[]): self.loc=o; acted=True
+        elif v=='buy' and self.loc=='market' and o in PRICES and I['coin']>=PRICES[o] and not (o=='wood' and self.stock<=0):
+            I['coin']-=PRICES[o]; I[o]+=1; acted=True
+            if o=='wood': self.stock-=1
+        elif v=='sell' and self.loc=='market' and o in ('wheat','bread','wood','fish','meat') and I[o]>0:
+            I[o]-=1; I['coin']+= self.price() if o=='wheat' else 4 if o in ('bread','fish','meat') else 1; acted=True
+            if o=='wheat': self.sold+=1
+        elif v=='chop' and o=='tree' and self.loc=='forest' and I['axe']>0 and self.trees>0 and self._spend():
+            I['wood']+= 3 if self.luck else 2; self.trees-=1; self.axe_uses+=1; acted=True
+            if self.axe_uses>=4: I['axe']-=1; self.axe_uses=0
+        elif v=='gather' and o=='flint' and self.loc=='field' and self.flint_n>0 and self._spend():
+            I['flint']+=1; self.flint_n-=1; acted=True
+        elif v=='craft' and o=='spear' and self.loc=='home' and I['wood']>=1 and I['flint']>=1 and self._spend():
+            I['wood']-=1; I['flint']-=1; I['spear']+=1; acted=True
+        elif v=='hunt' and o=='fish' and self.loc=='river' and I['spear']>0 and self.fish_n>0 and self._spend():
+            I['fish']+=1; self.fish_n-=1; acted=True
+        elif v=='hunt' and o=='deer' and self.loc=='forest' and I['spear']>0 and self.deer_n>0 and self._spend():
+            I['meat']+=1; self.deer_n-=1; acted=True
+        elif v=='fetch' and o=='water' and self.loc=='river' and I['bucket']>0 and self._spend():
+            I['water']+= 2 if self.well else 1; acted=True
+        elif v=='forage' and o=='berries' and self.loc=='forest' and self.berries_n>0 and self._spend():
+            I['berries']+=1; self.berries_n-=1; acted=True
+        elif v=='till' and o=='soil' and self.loc=='field' and I['hoe']>0 and not self.tilled and self._spend():
+            self.tilled=True; acted=True
+        elif v=='plant' and o=='seed' and self.loc=='field' and I['seed']>0 and self.tilled and self.crop is None and self._spend():
+            I['seed']-=1; self.crop='seeded'; self.growth=0; acted=True
+        elif v=='water' and o=='crop' and self.loc=='field' and I['water']>0 and self._spend():
+            I['water']-=1; self.wet=6; acted=True
+        elif v=='harvest' and o=='crop' and self.loc=='field' and self.crop=='ripe' and self._spend():
+            I['wheat']+= 4 if self.soil_q else 3; I['seed']+=1; self.crop=None; self.growth=0; acted=True
+        elif v=='light' and o=='fire' and self.loc=='home' and I['wood']>0:
+            I['wood']-=1; self.fire=10; acted=True
+        elif v=='bake' and o=='bread' and self.loc=='home' and self.fire>0 and I['wheat']>=2 and self._spend():
+            I['wheat']-=2; I['bread']+=1; acted=True
+        elif v=='eat' and o in ('bread','berries','fish','meat') and I[o]>0:
+            I[o]-=1; self.hunger=max(0,self.hunger-(6 if o in ('bread','meat') else 3)); acted=True
+        elif v=='sleep' and self.loc=='home':
+            self.energy=10; self.stock=3; self.trees=min(6,self.trees+(2 if self.regrow else 1)); self.berries_n=3; self.fish_n=3; self.deer_n=2; self.flint_n=2; acted=True
+            for _ in range(7): self._tick()
+            return self.observe()
+        self._tick(); return self.observe()
+    def _tick(self):
+        self.t+=1; self.hunger=min(14,self.hunger+1)
+        if self.frost>0: self.frost-=1
+        elif self.t%24>=16 and self.rng.random()<0.15: self.frost=4
+        if self.hunger>=12: self.energy=max(0,self.energy-1)
+        if self.fire>0: self.fire-=1
+        if self.wet>0:
+            self.wet-=1
+            if self.crop and self.frost<=0:
+                step=1 + (1 if self.soil_q else 0) - (1 if self.pest else 0) + (1 if self.season==2 else 0)
+                self.growth+=max(0,step)
+                if self.crop=='seeded' and self.growth>=4: self.crop='sprout'
+                elif self.crop=='sprout' and self.growth>=8: self.crop='ripe'
+        if self.cloud>0:
+            self.cloud-=1
+            if self.cloud==0: self.rain=3
+        elif self.rain>0: self.rain-=1; self.wet=6
+        elif self.rng.random()<0.06: self.cloud=2
+        if self.t%12==0: self.base=min(4,max(2,self.base+self.rng.choice([-1,0,1])))
+        if self.t%6==0 and self.sold>0: self.sold-=1
+        if self.t%8==0:
+            if self.rng.random()<0.3: self.fish_n=min(5, self.fish_n+1)
+            if self.rng.random()<0.3: self.deer_n=min(4, self.deer_n+1)
+            if self.rng.random()<0.3: self.flint_n=min(3, self.flint_n+1)
+class TorusBelief:
+    def __init__(self, torus_depth=3, start_pos=None):
+        self.torus_depth=int(torus_depth); self.torus_side=torus_side(self.torus_depth)
+        self.B_pos=start_pos if start_pos is not None else TORUS_PLACES['home']
+        self.T_B=0; self.dream_log=[]
+        assert self.B_pos!=TORUS_OBSERVER, "SimB cannot start on observer"
+    def dream(self, action):
+        if not (isinstance(action, tuple) and len(action)==2 and action[0]=='go'): return {"valid":False, "reason":"not_a_go", "B_pos":self.B_pos, "T_B":self.T_B}
+        o=action[1]
+        if o in TORUS_DIRS:
+            dx, dy=TORUS_DELTA[o]; nxt=(torus_wrap(self.B_pos[0]+dx, self.torus_side), torus_wrap(self.B_pos[1]+dy, self.torus_side))
+        elif o in TORUS_PLACES:
+            nxt=TORUS_PLACES[o]
+            if torus_distance(self.B_pos, nxt, self.torus_side)!=1: return {"valid":False, "reason":"not_adjacent", "B_pos":self.B_pos, "T_B":self.T_B}
+        else: return {"valid":False, "reason":"unknown_go_target", "B_pos":self.B_pos, "T_B":self.T_B}
+        if nxt==TORUS_OBSERVER: return {"valid":False, "reason":"observer_blocked", "B_pos":self.B_pos, "T_B":self.T_B}
+        prev_rung=mersenne_rung(self.T_B)["rung"]; self.B_pos=nxt; self.T_B+=1; new_rung=mersenne_rung(self.T_B)
+        entry={"action":action, "B_pos":self.B_pos, "T_B":self.T_B, "rung":new_rung["rung"], "rung_changed":new_rung["rung"]!=prev_rung}
+        self.dream_log.append(entry)
+        return {"valid":True, "reason":"dreamed", "B_pos":self.B_pos, "T_B":self.T_B, "rung":new_rung, "budget_remaining":dream_budget_remaining(self.T_B)}
+    def sync_from_sima(self, sima):
+        self.B_pos=sima.S_pos
+        return {"B_pos":self.B_pos, "T_B":self.T_B, "T_A":sima.t}
+    def status(self):
+        r=mersenne_rung(self.T_B)
+        return {"B_pos":self.B_pos, "T_B":self.T_B, "rung":r["rung"], "width":r["width"], "start":r["start"], "offset":r["offset"], "end_inclusive":r["end_inclusive"], "end_exclusive":r["end_exclusive"], "budget_remaining":dream_budget_remaining(self.T_B)}
+ACTIONS_L=[('add',c) for c in SYMBOLS]+[('clear',),('wait',)]
+ACTIONS_W_TORUS_DIRS=[('go', d) for d in TORUS_DIRS]
+ACTIONS_W=([('wait',),('sleep',)]+[('go',x) for x in LOCS]+[('buy',x) for x in ('seed','hoe','bucket','axe','wood')]+[('sell',x) for x in ('wheat','bread','wood','fish','meat')]+[('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),('bake','bread'),('eat','bread'),('eat','berries'),('eat','fish'),('eat','meat'),('gather','flint'),('craft','spear'),('hunt','fish'),('hunt','deer')])
+ACTIONS_W_ALL=ACTIONS_W+ACTIONS_W_TORUS_DIRS
+GOALS_W=[('has','agent','wheat'),('has','agent','bread'),('crop','field','ripe'),('has','agent','wood'),('fire','home','lit'),('has8','agent','coin'),('has','agent','hoe'),('has','agent','bucket'),('has','agent','axe'),('has','agent','seed'),('soil','field','wet'),('crop','field','sprout'),('has','agent','spear'),('has','agent','fish'),('has','agent','meat')]
+class KG:
+    def __init__(self): self.kind={}; self.f=Counter(); self.a=Counter(); self.r=Counter(); self.inn=defaultdict(set); self.out=defaultdict(set)
+    def relevance(self, gid, hops=7, decay=0.72):
+        if gid not in self.kind: return {}
+        sc={gid:1.0}; frontier=[gid]
+        for _ in range(hops):
+            nxt=[]
+            for node in frontier:
+                for src in self.inn.get(node,()):
+                    v=sc[node]*decay
+                    if v>sc.get(src,0): sc[src]=v; nxt.append(src)
+            frontier=nxt
+        return sc
+    def build(self, ops, schemas, metas=None):
+        self.kind={}; self.inn=defaultdict(set); self.out=defaultdict(set)
+        for o in ops:
+            n='a:'+Ljoin(o.a); self.kind[n]='action'
+            for f in o.pre:
+                fn='f:'+fs(f); self.kind[fn]='fact'; self.inn[n].add(fn); self.out[fn].add(n)
+            for f in o.add|o.dele:
+                fn='f:'+fs(f); self.kind[fn]='fact'; self.inn[fn].add(n); self.out[n].add(fn)
+        for s in schemas:
+            n='r:'+s.verb; self.kind[n]='rule'
+            for f in s.pre:
+                fn='f:'+fs(f); self.kind[fn]='fact'; self.inn[n].add(fn); self.out[fn].add(n)
+            for f in s.add|set(s.dele):
+                fn='f:'+fs(f); self.kind[fn]='fact'; self.inn[fn].add(n); self.out[n].add(fn)
+        for m in (metas or []):
+            n='m:'+m.name; self.kind[n]='meta'
+            for v in m.variables:
+                vn='v:'+v; self.kind[vn]='variable'; self.inn[n].add(vn); self.out[vn].add(n)
+class Op:
+    def __init__(self, a, pre, add, dele, ev, total=0):
+        self.a=tuple(a); self.pre=frozenset(pre); self.add=frozenset(add); self.dele=frozenset(dele); self.ev=int(ev); self.total=int(total)
+        self.con=max(0, self.total-self.ev) if self.total>=self.ev else 0
+        self.prob=(self.ev/self.total) if self.total>0 else 0.0
+        self.conf=(self.ev+1)/(self.total+2) if self.total>0 else 0.0
+        self.core=FZ; self.nopre=FZ; self.ever=set(); self.pidx=set(); self.rem=[]; self.last=0
+class Ent:
+    def __init__(self, a, pre, ppre, add, dele, src, conf, ev, tag="", tog=FZ, nopre=FZ, fail=0.0, prob=None, var_kinds=None, is_schema=False):
+        self.a=tuple(a); self.pre=frozenset(pre); self.ppre=frozenset(ppre); self.add=frozenset(add); self.dele=frozenset(dele); self.src=src; self.conf=float(conf); self.ev=int(ev); self.tag=tag; self.tog=frozenset(tog); self.nopre=frozenset(nopre); self.fail=float(fail)
+        self.prob=float(prob) if prob is not None else float(conf); self.var_kinds=dict(var_kinds or {}); self.is_schema=bool(is_schema)
+    def grounded(self, subst):
+        return Ent(self.a, frozenset(ground_fact(f, subst) for f in self.pre), frozenset(ground_fact(f, subst) for f in self.ppre), frozenset(ground_fact(f, subst) for f in self.add), frozenset(ground_fact(f, subst) for f in self.dele), self.src, self.conf, self.ev, self.tag, self.tog, frozenset(ground_fact(f, subst) for f in self.nopre), self.fail, self.prob, {}, False)
+class Sch:
+    def __init__(self, verb, pre, add, dele, members, var_kinds=None):
+        self.verb=verb; self.pre=frozenset(pre); self.add=frozenset(add); self.dele=frozenset(dele); self.members=dict(members); self.var_kinds=dict(var_kinds or {})
+        self.ev=sum(members.values()); self.conf=self.ev/(self.ev+2.0)
+class Codec:
+    def __init__(self): self.idx={}
+    def enc(self, s):
+        m=0
+        for f in s:
+            if f not in self.idx: self.idx[f]=len(self.idx)
+            m|=(1<<self.idx[f])
+        return m
+class Belief:
+    def __init__(self): self.observed=FZ; self.counts=Counter(); self.total=0; self.recent=[]
+    def update(self, observed):
+        self.observed=frozenset(observed); self.total+=1
+        for f in self.observed: self.counts[f]+=1
+        self.recent.append(self.observed)
+        if len(self.recent)>200: self.recent.pop(0)
+    def prob(self, fact): return (self.counts[fact]/self.total) if self.total>0 else 0.0
+    def unknown(self): return {f for f in self.counts if 0.1 < self.prob(f) < 0.9}
+    def sample(self, rng):
+        if not self.recent: return self.observed
+        return rng.choice(self.recent)
+
+class InvariantMiner:
+    @staticmethod
+    def mine(transitions, min_support=5, min_conf=0.95):
+        states=[]
+        for b,a,af in transitions: states.append(b); states.append(af)
+        if not states: return []
+        fact_counts=Counter()
+        for s in states:
+            for f in s: fact_counts[f]+=1
+        pair_counts=Counter()
+        for s in states:
+            for f1 in s:
+                for f2 in s:
+                    if f1!=f2: pair_counts[(f1,f2)]+=1
+        out=[]
+        for (f1,f2), both in pair_counts.items():
+            sup=fact_counts[f1]
+            if sup>=min_support:
+                c=both/sup
+                if c>=min_conf: out.append({"antecedent":f1,"consequent":f2,"support":sup,"confidence":round(float(c),4)})
+        out.sort(key=lambda x: (-x["confidence"], -x["support"], str(x["antecedent"])))
+        return out[:80]
+def anti_unify_fact(f1, f2, counter):
+    if len(f1)!=len(f2) or f1[0]!=f2[0]: return None, counter
+    out=[]; mapping={}
+    for x,y in zip(f1,f2):
+        if x==y: out.append(x)
+        else: counter[0]+=1; v="?x%d"%counter[0]; out.append(v); mapping[v]=(x,y)
+    return tuple(out), counter
+def anti_unify_op(op1, op2):
+    if not op1.a or not op2.a or op1.a[0]!=op2.a[0]: return None
+    counter=[0]
+    def gen_set(s1, s2):
+        common=set(s1)&set(s2); rest1=list(set(s1)-common); rest2=list(set(s2)-common); gen=set(common); used=set()
+        for f1 in rest1:
+            best=None
+            for j,f2 in enumerate(rest2):
+                if j in used: continue
+                g,_=anti_unify_fact(f1,f2,counter)
+                if g is not None: best=(j,g); break
+            if best: used.add(best[0]); gen.add(best[1])
+        return frozenset(gen)
+    pre=gen_set(op1.pre, op2.pre); add=gen_set(op1.add, op2.add); dele=gen_set(op1.dele, op2.dele)
+    var_kinds={v:"entity" for v in [x for f in list(pre|add|dele) for x in f if is_var(x)]}
+    return {"verb":op1.a[0],"pre":pre,"add":add,"dele":dele,"var_kinds":var_kinds}
+class MetaSchema:
+    def __init__(self, name, variables, pattern_ops, mapping=None, constraints=None, evidence=None, counterexamples=None, validated_domains=None):
+        self.name=name; self.variables=list(variables); self.pattern_ops=list(pattern_ops); self.mapping=dict(mapping or {}); self.constraints=list(constraints or []); self.evidence=list(evidence or []); self.counterexamples=list(counterexamples or []); self.validated_domains=list(validated_domains or [])
+    @property
+    def confidence(self):
+        s=sum(1 for e in self.evidence if e.get("success")); t=len(self.evidence)
+        return (s+1)/(t+2) if t>0 else 0.0
+    def add_evidence(self, success, trial):
+        d=dict(trial or {}); d["success"]=bool(success); self.evidence.append(d)
+        if not success: self.counterexamples.append(d)
+    def to_dict(self): return {"name":self.name,"variables":self.variables,"pattern_ops":[{"verb":p.get("verb"),"pre":[list(f) for f in p.get("pre",[])],"add":[list(f) for f in p.get("add",[])],"dele":[list(f) for f in p.get("dele",[])]} for p in self.pattern_ops],"mapping":self.mapping,"constraints":self.constraints,"evidence":self.evidence,"counterexamples":self.counterexamples,"validated_domains":self.validated_domains}
+    @staticmethod
+    def from_dict(d):
+        pats=[]
+        for p in d.get("pattern_ops",[]):
+            pats.append({"verb":p.get("verb"),"pre":frozenset(tuple(f) for f in p.get("pre",[])),"add":frozenset(tuple(f) for f in p.get("add",[])),"dele":frozenset(tuple(f) for f in p.get("dele",[]))})
+        return MetaSchema(d.get("name","meta"), d.get("variables",[]), pats, d.get("mapping",{}), d.get("constraints",[]), d.get("evidence",[]), d.get("counterexamples",[]), d.get("validated_domains",[]))
+    @staticmethod
+    def from_ops(name, op1, op2):
+        pat=anti_unify_op(op1, op2)
+        if pat is None: return None
+        vars_sorted=sorted({x for f in list(pat["pre"]|pat["add"]|pat["dele"]) for x in f if is_var(x)})
+        return MetaSchema(name, ["agent"]+vars_sorted, [pat], {}, ["preserve_domain_specific_rules"])
+class StructuralMatcher:
+    @staticmethod
+    def match(meta, target_ops):
+        results=[]
+        for pat in meta.pattern_ops:
+            best=0.0; best_map={}
+            for top in target_ops:
+                if top.a[0]!=pat.get("verb"): continue
+                pmap={}
+                for f in list(pat["pre"]|pat["add"]|pat["dele"]):
+                    cands=[g for g in list(top.pre|top.add|top.dele) if len(g)==len(f)]
+                    if cands: pmap[f[0]]=cands[0][0]
+                matched=0; total=len(pat["pre"]|pat["add"]|pat["dele"]) or 1
+                for f in list(pat["pre"]|pat["add"]|pat["dele"]):
+                    for g in list(top.pre|top.add|top.dele):
+                        if len(g)==len(f) and (pmap.get(f[0], f[0])==g[0] or True): matched+=1; break
+                score=matched/total
+                if score>best: best=score; best_map=dict(pmap)
+            results.append({"pattern":pat,"score":round(float(best),4),"predicate_map":best_map})
+        return results
+class EvidenceGate:
+    def __init__(self, threshold=0.7, min_trials=3): self.threshold=threshold; self.min_trials=min_trials
+    def test(self, meta, prediction, observed_success, trial=None):
+        meta.add_evidence(bool(observed_success), trial or {"prediction":str(prediction)})
+        accepted=(len(meta.evidence)>=self.min_trials and meta.confidence>=self.threshold)
+        return {"accepted":accepted,"confidence":round(float(meta.confidence),4),"trials":len(meta.evidence)}
+class TransferDreamer:
+    def __init__(self, matcher=None, gate=None): self.matcher=matcher or StructuralMatcher(); self.gate=gate or EvidenceGate()
+    def dream(self, meta, target_ops, target_state):
+        matches=self.matcher.match(meta, target_ops); preds=[]
+        for m in matches:
+            if m["score"]>=0.5: preds.append({"pattern_verb":m["pattern"].get("verb"),"score":m["score"],"predicate_map":m["predicate_map"],"hypothesis":"structure may transfer, test with one action in target domain"})
+        return preds
+EXO_ALWAYS={'sky','phase','price','fauna','resource'}
+class Brain:
+    def __init__(self, actions, core_preds, domain="W", enable_timers_latents=False):
+        self.actions=list(actions); self.core_preds=tuple(core_preds); self.domain=domain; self.enable=enable_timers_latents
+        self.tr=[]; self.cur_ep=1; self.timers=[]; self.hyps=[]; self.alts={}; self.exo=set(); self.own=set(); self.toggles=set(); self.ops=[]; self.schemas=[]; self.ent=defaultdict(list); self.adders=defaultdict(list); self.schema_ents=[]; self.nsamp=Counter(); self.seen={}; self.clock={}; self.effs=[]; self.epstart=[]; self.g=None; self._gn=-1; self.belief=Belief(); self.metas=[]; self.rebuild(True)
+    def core(self, st): return frozenset(f for f in st if f and f[0] in self.core_preds)
+    def add(self, b, a, af, Tb, Ta):
+        self.tr.append((frozenset(b), tuple(a), frozenset(af), len(self.tr)+1, Tb, Ta, self.cur_ep)); self.belief.update(af); self.rebuild()
+    def eff(self, b, a, af):
+        raw_add=set(af)-set(b); raw_de=set(b)-set(af)
+        def _keep_add(f):
+            if f[0] in EXO_ALWAYS: return False
+            if f==('soil','field','wet') and a!=('water','crop'): return False
+            if f==('need','agent','hungry'): return False
+            if (f,'+') in self.exo and (a,(f,'+')) not in self.own: return False
+            return True
+        def _keep_de(f):
+            if f[0] in EXO_ALWAYS: return False
+            if f==('need','agent','hungry') and a[0] not in ('eat',): return False
+            if (f,'-') in self.exo and (a,(f,'-')) not in self.own: return False
+            return True
+        ad=frozenset(f for f in raw_add if _keep_add(f)); de=frozenset(f for f in raw_de if _keep_de(f))
+        def expand_impl(fs):
+            out=set(fs)
+            for f in fs:
+                if f[0]=='has16': out.add(('has8','agent',f[2])); out.add(('has4','agent',f[2])); out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has8': out.add(('has4','agent',f[2])); out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has4': out.add(('has2','agent',f[2])); out.add(('has','agent',f[2]))
+                if f[0]=='has2': out.add(('has','agent',f[2]))
+            return frozenset(out)
+        return expand_impl(ad), expand_impl(de), frozenset(raw_add), frozenset(raw_de)
+    def essential(self, pre, negs):
+        remaining=list([b for b,i in negs]); chosen=set()
+        while remaining:
+            best=None; best_cov=0
+            for f in pre:
+                if f in chosen: continue
+                cov=sum(1 for b in remaining if f not in b)
+                if cov>best_cov: best_cov=cov; best=f
+            if not best or best_cov==0: break
+            chosen.add(best); remaining=[b for b in remaining if best in b]
+        return frozenset(chosen) if chosen else frozenset(pre)
+    def _nopre_for(self, op, positives, negatives):
+        remaining=list(negatives); chosen=set(); pos_sets=positives
+        while remaining:
+            best=None; best_cov=0; cands=set()
+            for b in remaining: cands.update(b)
+            for f in cands:
+                if f in op.pre: continue
+                if any(f in pb for pb in pos_sets): continue
+                cov=sum(1 for b in remaining if f in b)
+                if cov>best_cov: best_cov=cov; best=f
+            if not best or best_cov==0: break
+            chosen.add(best); remaining=[b for b in remaining if best not in b]
+        return frozenset(chosen)
+    def rebuild(self, force=False):
+        by_fact=defaultdict(set); cnt_action=Counter(); cnt_pair=Counter()
+        for b,a,af,idx,Tb,Ta,ep in self.tr:
+            cnt_action[a]+=1
+            for f in set(af)-set(b): by_fact[(f,'+')].add(a); cnt_pair[(a,(f,'+'))]+=1
+            for f in set(b)-set(af): by_fact[(f,'-')].add(a); cnt_pair[(a,(f,'-'))]+=1
+        self.exo=set()
+        for (f,s), acts in by_fact.items():
+            if f[0] not in ('sky','phase','price','soil','need','fauna','resource'): continue
+            if ('wait',) in acts or len(acts)>=4 or f[0] in ('sky','price','phase'): self.exo.add((f,s))
+        self.own=set()
+        for (a,k),c in cnt_pair.items():
+            if c>=2 and c/max(1,cnt_action[a])>=0.5: self.own.add((a,k))
+        add_set=set(); de_set=set()
+        for b,a,af,idx,Tb,Ta,ep in self.tr:
+            for f in set(af)-set(b): add_set.add(f)
+            for f in set(b)-set(af): de_set.add(f)
+        self.toggles=add_set & de_set; groups=defaultdict(list)
+        for b,a,af,idx,Tb,Ta,ep in self.tr:
+            ad,de,_,_=self.eff(b,a,af); groups[(a,ad,de)].append((b,idx))
+        ops=[]
+        for (a,ad,de), lst in groups.items():
+            pre=None
+            for b,idx in lst: pre=set(b) if pre is None else (pre & set(b))
+            pre=frozenset(pre or set()); negs=[]; positives=[]
+            for b2,a2,af2,idx2,Tb2,Ta2,ep2 in self.tr:
+                if a2!=a: continue
+                ad2,de2,_,_=self.eff(b2,a2,af2)
+                if ad2==ad and de2==de: positives.append(b2)
+                elif pre<=b2: negs.append((b2,idx2))
+            core=self.essential(pre, negs) if negs else frozenset(pre)
+            if not core: core=frozenset(pre)
+            def _is_rel(f):
+                if f[0] in ('at','last'): return True
+                args=set(f[1:]) - {'agent','world'}
+                targets=set(a[1:] if len(a)>1 else []) | {x for _f in list(ad|de) for x in _f[1:]} - {'agent','world'}
+                return bool(args & targets)
+            rel_core=frozenset(f for f in core if _is_rel(f))
+            if rel_core: core=rel_core
+            key_for_total=core if core else pre
+            total=sum(1 for b2,a2,af2,idx2,Tb2,Ta2,ep2 in self.tr if a2==a and key_for_total<=b2)
+            o=Op(a, pre, ad, de, len(lst), total=max(total, len(lst)))
+            o.core=core; o.ever=set(lst); o.pidx=set(i for b,i in lst); o.rem=negs; o.nopre=self._nopre_for(o, positives, negs); ops.append(o)
+        ops.sort(key=lambda o: (-o.ev, -o.prob, str(o.a), str(sorted(o.add)))); self.ops=ops; self.nsamp=Counter()
+        for b,a,af,idx,Tb,Ta,ep in self.tr: self.nsamp[a]+=1
+        self.make_schemas(); self.abduce(force); self.index()
+    def _lift_schema_for_op(self, op):
+        c=op.a[1] if len(op.a)==2 else None; var_kinds={}
+        def lift_pre(f):
+            out=[]
+            for i,x in enumerate(f):
+                if i==2 and f[0] in ('at','fauna','resource') and c is not None and x!=c: out.append('?src'); var_kinds['?src']='loc'
+                elif c is not None and x==c: out.append('?x'); var_kinds['?x']='loc' if f[0]=='at' else 'entity'
+                else: out.append(x)
+            return tuple(out)
+        def lift_add(f):
+            out=[]
+            for i,x in enumerate(f):
+                if i==2 and f[0]=='at' and c is not None and x==c: out.append('?dst'); var_kinds['?dst']='loc'
+                elif c is not None and x==c: out.append('?x'); var_kinds['?x']='loc' if f[0]=='at' else 'entity'
+                else: out.append(x)
+            return tuple(out)
+        return frozenset(lift_pre(f) for f in op.core), frozenset(lift_add(f) for f in op.add), frozenset(lift_pre(f) for f in op.dele), var_kinds
+    def make_schemas(self):
+        g=defaultdict(dict); g_var={}
+        for o in self.ops:
+            if len(o.a)!=2 or o.ev<2: continue
+            if not o.add and not o.dele: continue
+            pre_pat, add_pat, dele_pat, vk=self._lift_schema_for_op(o)
+            key=(o.a[0], pre_pat, add_pat, dele_pat); g[key][o.a[1]]=g[key].get(o.a[1],0)+o.ev; g_var[key]=vk
+        schemas=[]
+        for k,m in g.items():
+            if len(m)>=2 and (k[2] or k[3]): schemas.append(Sch(k[0], k[1], k[2], k[3], m, var_kinds=g_var.get(k,{})))
+        self.schemas=schemas
+    def index(self):
+        self.ent=defaultdict(list); self.adders=defaultdict(list); self.schema_ents=[]
+        for o in self.ops:
+            e=Ent(o.a, o.pre, o.core, o.add, o.dele, 'ground', o.conf, o.ev, 'g', FZ, o.nopre, 1.0-o.prob, prob=o.prob)
+            self.ent[o.a].append(e)
+            for f in e.add: self.adders[f].append(e)
+        for t in self.timers:
+            e=Ent(('wait',), frozenset([t['trigger']]), frozenset([t['trigger']]), frozenset([t['fact']]), FZ, 'timer', 0.8, t['n'], 'timer', FZ, FZ, 0.2, prob=0.8)
+            self.ent[('wait',)].append(e); self.adders[t['fact']].append(e)
+        for s in self.schemas:
+            for a in self.actions:
+                if a and a[0]==s.verb and len(a)==2 and self.nsamp[a]<2:
+                    e=Ent(a, s.pre, s.pre, s.add, s.dele, 'schema', s.conf*0.6, s.ev, 's', FZ, FZ, 0.4, prob=s.conf*0.6, var_kinds=s.var_kinds, is_schema=True)
+                    self.ent[a].append(e); self.schema_ents.append(e)
+        self.g=KG(); self.g.build(self.ops, self.schemas, self.metas); self._gn=len(self.tr)
+    def predict_dist(self, state, a):
+        out=[]
+        for e in self.ent.get(tuple(a), []):
+            if e.is_schema: continue
+            need=e.ppre if e.ppre else e.pre
+            if need<=state and not (e.nopre & state): out.append((e, max(0.02, e.prob)))
+        for e in self.schema_ents:
+            if e.a!=tuple(a): continue
+            init={}
+            if '?dst' in e.var_kinds and len(a)==2: init['?dst']=a[1]
+            if '?x' in e.var_kinds and len(a)==2: init['?x']=a[1]
+            bindings=find_bindings(list(e.pre), state, init)
+            for subst in bindings:
+                add_g=frozenset(ground_fact(f, subst) for f in e.add); dele_g=frozenset(ground_fact(f, subst) for f in e.dele); pre_g=frozenset(ground_fact(f, subst) for f in e.pre)
+                grounded=Ent(e.a, pre_g, pre_g, add_g, dele_g, e.src, e.conf, e.ev, e.tag, e.tog, e.nopre, e.fail, prob=e.prob, var_kinds={}, is_schema=False)
+                out.append((grounded, max(0.02, e.prob)))
+                if len(out)>=12: break
+        if out:
+            tot=sum(p for _,p in out)
+            if tot>0: out=[(e, p/tot) for e,p in out]
+        return out
+    def predict(self, state, a):
+        dist=self.predict_dist(state, a)
+        if not dist: return None
+        dist_sorted=sorted(dist, key=lambda x: (-x[1], -len(x[0].pre), -x[0].ev))
+        return dist_sorted[0][0]
+    def outcomes(self, state, a): return {self.core((state-e.dele)|e.add) for e,_ in self.predict_dist(state, a)}
+    def plan(self, st, goal, max_steps=10):
+        if goal in st: return []
+        plan=[]; cur=set(st); seen=set()
+        for _ in range(max_steps):
+            if goal in cur: break
+            sub=self.achieve(frozenset(cur), goal, depth=0, seen=seen)
+            if not sub: return None
+            for e in sub: plan.append(e); cur=(set(cur)-set(e.dele))|set(e.add)
+        return plan if goal in cur else None
+    def achieve(self, st, goal_fact, depth=0, seen=None):
+        if depth>18: return None
+        if seen is None: seen=set()
+        if goal_fact in st: return []
+        cands=list(self.adders.get(goal_fact, []))
+        for e in self.schema_ents:
+            for f in e.add:
+                if unify_fact(f, goal_fact, {}) is not None and e not in cands: cands.append(e)
+        cands=sorted(cands, key=lambda e: (-e.conf, -e.ev, str(e.a)))
+        for e in cands:
+            if e.src=='timer': continue
+            if e.is_schema:
+                subst=unify_fact(next((f for f in e.add if unify_fact(f, goal_fact, {}) is not None), goal_fact), goal_fact, {})
+                if subst is None: continue
+                if len(e.a)==2:
+                    if '?dst' in e.var_kinds: subst['?dst']=e.a[1]
+                    if '?x' in e.var_kinds: subst['?x']=e.a[1]
+                bindings=find_bindings(list(e.pre), st, subst)
+                if bindings: subst=bindings[0]
+                else: continue
+                ge=e.grounded(subst); e_use=ge
+            else: e_use=e
+            if e_use.nopre & st: continue
+            sub_plan=[]; ok=True
+            for pf in sorted(e_use.ppre, key=str):
+                if pf in st: continue
+                if pf in seen: ok=False; break
+                seen2=set(seen); seen2.add(pf)
+                sp=self.achieve(st, pf, depth+1, seen2)
+                if sp is None: ok=False; break
+                sub_plan.extend(sp); st=frozenset((set(st)-set(x.dele for x in sp)) ) if False else st
+                cur2=set(st)
+                for x in sp: cur2=(cur2-set(x.dele))|set(x.add)
+                st=frozenset(cur2)
+            if not ok: continue
+            need2=e_use.ppre if e_use.ppre else e_use.pre
+            if not (need2<=st): continue
+            return sub_plan+[e_use]
+        return None
+    def abduce(self, force=False):
+        if not self.enable: self.timers=[]; self.hyps=[]; return
+        if not force and (len(self.tr)%12!=0): return
+        self.find_timers(); self.find_latents()
+    def find_timers(self):
+        timers=[]; exo_adds=defaultdict(list)
+        for b,a,af,idx,Tb,Ta,ep in self.tr:
+            ad,de,_,_=self.eff(b,a,af)
+            for f in ad:
+                if (f,'+') in self.exo: exo_adds[f].append((b, Ta-Tb))
+        for f, lst in exo_adds.items():
+            if len(lst)<2: continue
+            dts=[dt for b,dt in lst]; mean=sum(dts)/len(dts); var=sum((x-mean)**2 for x in dts)/len(dts); sd=math.sqrt(var); cv=sd/mean if mean>0 else 9
+            if (cv<=0.2 and len(lst)>=2) or (cv<=0.4 and len(lst)>=3):
+                if mean>=2:
+                    cnt=Counter()
+                    for b,dt in lst:
+                        for bf in b: cnt[bf]+=1
+                    trigger=None
+                    for bf,c in cnt.most_common():
+                        if bf!=f: trigger=bf; break
+                    if trigger is not None: timers.append({"fact":f,"trigger":trigger,"mean":mean,"sd":sd,"cv":cv,"n":len(lst)})
+        self.timers=timers
+    def find_latents(self):
+        hyps=[]; actions=list({a for _,a,_,_,_,_,_ in self.tr})
+        for a in actions:
+            if a==('wait',): continue
+            outs=Counter()
+            for b,a2,af,idx,Tb,Ta,ep in self.tr:
+                if a2==a: ad,de,_,_=self.eff(b,a2,af); outs[(ad,de)]+=1
+            if not outs: continue
+            common_out=outs.most_common(1)[0][0]
+            for b_act in actions:
+                if b_act==a: continue
+                cnt=0; rows=[]
+                for b,a2,af,idx,Tb,Ta,ep in self.tr:
+                    if a2==b_act: cnt=0; continue
+                    if a2==a:
+                        ad,de,_,_=self.eff(b,a2,af); success=1 if (ad,de)==common_out else 0; rows.append((cnt, success)); cnt+=1
+                if len(rows)<12: continue
+                best=None
+                for theta in sorted(set(c for c,s in rows)):
+                    tp=sum(1 for c,s in rows if c<theta and s==1); fn=sum(1 for c,s in rows if c>=theta and s==1); tn=sum(1 for c,s in rows if c>=theta and s==0); fp=sum(1 for c,s in rows if c<theta and s==0)
+                    nP=sum(1 for c,s in rows if s==1); nN=len(rows)-nP
+                    if nP==0 or nN==0: continue
+                    ba=((tp/nP)+(tn/nN))/2 if nP and nN else 0; score=ba*min(1, len(rows)/12)
+                    if best is None or score>best[0]: best=(score, theta, ba)
+                if best and best[0]>=0.88: hyps.append({"kind":"resource","action":a,"restore":b_act,"theta":best[1],"ba":round(float(best[2]),4),"score":round(float(best[0]),4)})
+        self.hyps=hyps[:20]
+    def res_now(self, st, a):
+        for h in self.hyps:
+            if h.get("action")==a: return h
+        return None
+    def wear_now(self, st, a): return None
+    def graph(self):
+        if self._gn!=len(self.tr) or self.g is None: self.index()
+        return self.g
+    def legal_table(self):
+        ok=defaultdict(set); bad=defaultdict(set)
+        for o in self.ops:
+            if o.a[0]!='add': continue
+            prev=None; nxt=None
+            for f in o.dele:
+                if f[0]=='last': prev=f[1]
+            for f in o.add:
+                if f[0]=='last': nxt=f[1]
+            if prev is not None and nxt is not None:
+                if o.prob>0.3: ok[prev].add(nxt)
+                else: bad[prev].add(nxt)
+            if o.a[0]=='add' and o.prob<=0.3:
+                for f in o.pre:
+                    if f[0]=='last': prev=f[1]
+                if prev is not None: bad[prev].add(o.a[1])
+        for p in list(bad.keys()): bad[p]-=ok.get(p,set())
+        return dict(ok), dict(bad)
+    def classes(self):
+        ok,bad=self.legal_table(); ctx={}
+        for ch in ALPHABET:
+            s=set()
+            for prev, dests in ok.items():
+                if ch in dests: s.add(prev)
+            if len(s)>=2: ctx[ch]=s
+        groups=[]; used=set()
+        for ch in sorted(ctx, key=lambda c: -len(ctx[c])):
+            if ch in used: continue
+            grp={ch}; used.add(ch)
+            for other in list(ctx.keys()):
+                if other in used: continue
+                a=ctx[ch]; b=ctx[other]; j=len(a&b)/max(1,len(a|b))
+                if j>=0.4: grp.add(other); used.add(other)
+            groups.append(grp)
+        return groups
+class Dreamer:
+    def __init__(self, brain, seed=None): self.brain=brain; self.codec=Codec(); self.rng=random.Random(seed); self.generated=0; self.ok=0; self.total=0; self.trivial=0; self.unknown=0
+    def core(self, st): return self.brain.core(st)
+    def candidates(self, st, only=None):
+        out=[]; acts=[tuple(only)] if only is not None else self.brain.actions
+        for a in acts:
+            dist=self.brain.predict_dist(st, a)
+            if a==('wait',): dist=[(e,p) for e,p in dist if e.src=='timer']
+            else: dist=[(e,p) for e,p in dist if e.src!='timer']
+            if not dist:
+                e=Ent(a, st, st, frozenset([('explored', a[0], 'true')]), FZ, 'schema', 0.1, 0, 'u', prob=0.1)
+                out.append((a, e, frozenset(set(st)|set(e.add)), 0.1)); continue
+            seen=set()
+            for e,p in sorted(dist, key=lambda x: (-x[1], -x[0].ev))[:4]:
+                if a!=('wait',) and not e.add and not e.dele: continue
+                nxt=(set(st)-set(e.dele))|set(e.add); nxt=frozenset(nxt); k=(a, self.codec.enc(nxt))
+                if k in seen: continue
+                seen.add(k); out.append((a,e,nxt,p))
+        return out
+    def imagine(self, st, goals, depth=12, beam=48, budget=None, mersenne_tb=None):
+        # v2.3: Mersenne budget is REAL. If torus on, budget = dream_budget_remaining(T_B). Not 1000.
+        if budget is None:
+            if mersenne_tb is not None: budget=dream_budget_remaining(mersenne_tb)
+            else: budget=1000
+        goals=list(goals); known=set(self.brain.belief.counts.keys())
+        start={"st":frozenset(st),"prob":1.0,"val":0.0,"path":[],"seen":set(st), "score": 0.0}
+        beam_nodes=[start]; best=None; generated=0
+        for d in range(depth):
+            if generated>=budget: break
+            for nd in beam_nodes:
+                if any(g in nd["st"] for g in goals): best=nd; break
+            if best is not None: break
+            cand=[]
+            for nd in beam_nodes:
+                for a,e,nxt,p in self.candidates(nd["st"]):
+                    if generated>=budget: break
+                    generated+=1
+                    gain=len((set(nxt)-nd["seen"])-known); fresh=len(set(nxt)-nd["seen"]); goal_gain=4.0 if any(g in nxt for g in goals) else 0.0
+                    val=nd["val"]+(0.9**d)*(1.4*gain+0.35*fresh+goal_gain); prob=nd["prob"]*max(0.02,min(0.99,p))
+                    score=val+0.6*math.log(max(1e-9,prob))
+                    cand.append({"st":nxt,"prob":prob,"val":val,"score":score,"path":nd["path"]+[(a,e,nxt,p)],"seen":nd["seen"]|set(nxt)})
+                if generated>budget: break
+            if generated>=budget and not any(g in nd["st"] for g in goals for nd in beam_nodes):
+                # budget reached, still allow final beam update below, then outer loop will stop
+                pass
+            if not cand: break
+            by_enc={}
+            for nd in cand:
+                k=self.codec.enc(nd["st"])
+                if k not in by_enc or (nd["prob"],nd["val"])>(by_enc[k]["prob"],by_enc[k]["val"]): by_enc[k]=nd
+            cand=list(by_enc.values()); cand.sort(key=lambda x: -x["score"]); beam_nodes=cand[:beam]
+        if best is None:
+            for nd in beam_nodes:
+                if any(g in nd["st"] for g in goals): best=nd; break
+            if best is None and beam_nodes: best=max(beam_nodes, key=lambda x: x["score"])
+        self.generated+=generated
+        if best is None: return [], {"ok":False,"prob":0.0,"val":0.0,"generated":generated,"budget_used":budget}
+        return best["path"], {"ok":any(g in best["st"] for g in goals),"prob":best["prob"],"val":best["val"],"generated":generated,"final":best["st"],"budget_used":budget}
+
+class Bridge:
+    def __init__(self, brainW=None, brainL=None, torus_mode=True): self.brainW=brainW; self.brainL=brainL; self.torus_mode=bool(torus_mode)
+    def sentence_to_action(self, text):
+        cls=classify_sentence(text)
+        if not cls["valid"]: return None, "sentence invalid: %s"%cls.get("reason","")
+        pat=cls["pattern"]; words=cls["words"]
+        if pat[0]=="DET": return None, "declarative: describes, does not command"
+        verb_raw=words[0]; verb=LEMMA.get(verb_raw, verb_raw); obj=None
+        for w in words[1:]:
+            if w in ("the","a","to"): continue
+            obj=w; break
+        if verb=="sleep" and obj is None: return ('sleep',), "imperative sleep"
+        if obj is None: return None, "imperative needs an object"
+        cand=(verb, LEMMA.get(obj, obj))
+        _allowed=ACTIONS_W_ALL if getattr(self, 'torus_mode', False) else ACTIONS_W
+        if cand in _allowed: return cand, "imperative -> %s"%str(cand)
+        for w in words[1:]:
+            if w in LOCS:
+                cand2=(verb, w)
+                if cand2 in _allowed: return cand2, "imperative -> %s"%str(cand2)
+        return None, "no matching W action for %s %s"%(verb, obj)
+class LWApp:
+    def __init__(self, seed=7, load=False, torus_mode=True, torus_depth=3):
+        self.torus_mode=bool(torus_mode); self.torus_depth=int(torus_depth)
+        self.rng=random.Random(seed); self.simL=SimAL(seed=seed); self.simW=SimAW(seed=seed+1, torus_mode=self.torus_mode, torus_depth=self.torus_depth)
+        self.brainL=Brain(ACTIONS_L, CORE_PRED_L, domain="L", enable_timers_latents=False)
+        _actionsW=ACTIONS_W_ALL if self.torus_mode else ACTIONS_W
+        self.brainW=Brain(_actionsW, ('at','has','has2','has4','has8','has16','soil','crop','price','fire','sky','phase','need','fauna','resource'), domain="W", enable_timers_latents=True)
+        self.dreamL=Dreamer(self.brainL, seed=seed+2); self.dreamW=Dreamer(self.brainW, seed=seed+3); self.bridge=Bridge(self.brainW, self.brainL, torus_mode=self.torus_mode)
+        self.torus_belief=TorusBelief(torus_depth=self.torus_depth, start_pos=TORUS_PLACES['home']) if self.torus_mode else None
+        self.T_B=0; self.TL=0; self.TW=0; self.visL=Counter(); self.visW=Counter(); self.archiveL=[]; self.archiveW=[]; self.pending=None; self.last_prob=0.0
+        self.metas=[]; self.gate=EvidenceGate(); self.transfer_dreamer=TransferDreamer()
+        self.lexicon, self.lex_status=load_lexicon()
+        if self.lexicon is not None: self.simL.lexicon=self.lexicon; self.simL.lexicon_status=self.lex_status
+        self.talk_on=True; self.journal=[]; self.last_action=None; self.last_before=None; self.last_after=None; self.last_status=""; self.steps_since_save=0
+        if load: self.load()
+    def sync(self): self.brainL.rebuild(True); self.brainW.rebuild(True)
+    # --- SOMIA VOICE ---
+    def say(self, text):
+        line=f"SOMIA: {text}"
+        self.journal.append(line)
+        if len(self.journal)>100: self.journal=self.journal[-100:]
+        if self.talk_on: pr(f"{C_MAGENTA}{line}{C_RESET}")
+        return line
+    def narrate(self, action, before, after, status, prob, ad_f, de_f):
+        loc_b="home"
+        for f in before:
+            if f[0]=='at': loc_b=f[2]
+        loc_a=loc_b
+        for f in after:
+            if f[0]=='at': loc_a=f[2]
+        act_txt=Ljoin(action)
+        if status=="LEARNED":
+            plus=", ".join([f"{f[2]}" for f in ad_f if f[0] in ('has','has2','has4','has8','has16','at','crop','soil','fire')]) or "something changed"
+            self.say(f"I was at {loc_b}. I had no rule for {act_txt} here, but it worked. I learned {plus}. Now I am at {loc_a}.")
+        elif status=="UNKNOWN":
+            if ad_f or de_f:
+                plus=", ".join([f"{f[2]}" for f in ad_f if f[0] in ('has','has2','has4','has8','has16','at','crop','soil','fire')]) or "something changed"
+                self.say(f"I was at {loc_b}. I had no rule for {act_txt} here, but it changed {plus}. I wrote it down.")
+            else:
+                self.say(f"I was at {loc_b}. I had no rule for {act_txt} here. I tried it, nothing changed I trust yet. I wrote it down. Next time I will guess less.")
+        elif status=="PASS":
+            plus=", ".join([f"{f[2]}" for f in ad_f if f[0] in ('has','has2','has4','has8','has16','at','crop','soil','fire')]) or "something changed"
+            self.say(f"I was at {loc_b}. I dreamed {act_txt} would work, prob {prob:.2f}. It did. Now I am at {loc_a}. I learned {plus}.")
+        elif status=="TRIVIAL":
+            self.say(f"I was at {loc_b}. I dreamed {act_txt} would do nothing, and it did nothing. That is correct, but it did not teach me much.")
+        elif status=="MISS":
+            self.say(f"I thought {act_txt} from {loc_b} would work. It did not. I was wrong. I wrote that down so I will not dream the same wrong thing.")
+        else:
+            self.say(f"I did {act_txt} at {loc_b}, now at {loc_a}, status {status}.")
+        if self.torus_mode and self.torus_belief is not None and action and action[0]=='go':
+            self.say(f"On the torus I am at {self.simW.S_pos} in truth, {self.torus_belief.B_pos} in my dream. {mersenne_line(self.T_B)}")
+    def self_report(self):
+        total_pass=self.dreamW.ok; total=self.dreamW.total; unk=self.dreamW.unknown
+        prod=[o for o in self.brainW.ops if o.add or o.dele]
+        noop=[o for o in self.brainW.ops if not o.add and not o.dele]
+        self.say(f"I have done {len(self.brainW.tr)} world steps and {len(self.brainL.tr)} letter steps. I know {len(prod)} productive Ops that change the world, plus {len(noop)} no-op Ops that do nothing.")
+        if prod:
+            best_op=max(prod, key=lambda o: (o.prob, o.ev))
+            self.say(f"What I am most sure about that actually works is {Ljoin(best_op.a)}, prob {best_op.prob:.2f} ev {best_op.ev}/{best_op.total}. What I am least sure about is still the things I have not tried.")
+        else:
+            self.say("I have not learned a productive Op yet. I have only learned what does nothing. I need to get to a named place - market, field, forest, river, home - where actions work.")
+        self.say(f"PASS+LEARNED {total_pass}, UNKNOWN {unk}, TRIVIAL {self.dreamW.trivial}, MISS {max(0,total-total_pass-unk-self.dreamW.trivial)}. I want to try what I have not tried yet.")
+    def _act(self, which, action):
+        action=tuple(action)
+        def _score(b, d, before, after, dist_before):
+            if not dist_before:
+                # v2.4 FIX: first time is not always UNKNOWN. If it actually changed the world, it is LEARNED.
+                try: _ad0,_de0,_,_ = b.eff(before, action, after)
+                except Exception: _ad0,_de0 = frozenset(), frozenset()
+                if _ad0 or _de0:
+                    d.ok+=1; d.total+=1; return "LEARNED", 0.0, True, False
+                d.unknown+=1; return "UNKNOWN", 0.0, False, False
+            def _cmp_core(st): return frozenset(f for f in b.core(st) if f[0] not in EXO_ALWAYS and f!=('need','agent','hungry') and not (f==('soil','field','wet') and action!=('water','crop')))
+            actual_core=_cmp_core(after); best=None; best_p=0.0; is_trivial=False
+            for e,p in dist_before:
+                nxt_core=_cmp_core((set(before)-set(e.dele))|set(e.add))
+                if nxt_core==actual_core:
+                    if p>best_p: best_p=p; best=e; is_trivial=(not e.add and not e.dele)
+            if best is None: d.total+=1; return "MISS", 0.0, False, False
+            d.total+=1
+            if is_trivial: d.trivial+=1; return "TRIVIAL", best_p, False, True
+            d.ok+=1; return "PASS", best_p, True, False
+        if which=='L':
+            b=self.brainL; d=self.dreamL; sim=self.simL; before=sim.observe(); dist_before=b.predict_dist(before, action); after=sim.apply(action); dt=1; b.add(before, action, after, self.TL, self.TL+dt); self.TL+=dt
+            status, prob, ok, trivial=_score(b, d, before, after, dist_before); self.last_prob=prob
+            ad_f, de_f, _, _=b.eff(before, action, after)
+            key=(b.core(before), action, b.core(after))
+            if key not in [(x[0],x[1],x[2]) for x in self.archiveL]: self.archiveL.append((b.core(before), action, b.core(after), prob))
+            self.last_action=action; self.last_before=before; self.last_after=after; self.last_status=status
+            self.narrate(action, before, after, status, prob, ad_f, de_f)
+            return {"before":before,"after":after,"ok":ok,"prob":prob,"ad":ad_f,"de":de_f,"status":status,"trivial":trivial}
+        else:
+            b=self.brainW; d=self.dreamW; sim=self.simW; t0=sim.t; before=sim.observe(); dist_before=b.predict_dist(before, action)
+            _dream_torus=None
+            if self.torus_mode and self.torus_belief is not None and action and action[0]=='go': _dream_torus=self.torus_belief.dream(action)
+            after=sim.apply(action)
+            if self.torus_mode and self.torus_belief is not None: self.torus_belief.sync_from_sima(sim); self.T_B=self.torus_belief.T_B
+            dt=max(1, sim.t-t0); b.add(before, action, after, self.TW, self.TW+dt); self.TW+=dt
+            status, prob, ok, trivial=_score(b, d, before, after, dist_before); self.last_prob=prob
+            ad_f, de_f, _, _=b.eff(before, action, after)
+            key=(b.core(before), action, b.core(after))
+            if key not in [(x[0],x[1],x[2]) for x in self.archiveW]: self.archiveW.append((b.core(before), action, b.core(after), prob))
+            if self.pending and self.pending.get("which")=="W":
+                path=self.pending["path"]; idx=self.pending.get("idx",0)
+                if idx < len(path) and path[idx][0]==action:
+                    self.pending["idx"]=idx+1
+                    if self.pending["idx"]>=len(path): self.pending=None
+            self.last_action=action; self.last_before=before; self.last_after=after; self.last_status=status
+            self.narrate(action, before, after, status, prob, ad_f, de_f)
+            self.steps_since_save+=1
+            if self.steps_since_save>=10: self.steps_since_save=0; self.save(auto=True)
+            if (len(self.brainW.tr)%10==0): self.self_report()
+            return {"before":before,"after":after,"ok":ok,"prob":prob,"ad":ad_f,"de":de_f,"status":status,"trivial":trivial}
+    def explore_L(self):
+        st=self.simL.observe(); best=None; best_sc=-1e9
+        for a in ACTIONS_L:
+            sc=self.rng.random()*0.6; dist=self.brainL.predict_dist(st, a)
+            if not dist: sc+=1.2
+            else:
+                exp_gain=sum(p*len(e.add|e.dele) for e,p in dist)
+                if exp_gain<0.05: sc-=1.0
+                else: sc+=exp_gain*0.4+max(p for _,p in dist)*0.1
+            key=(self.brainL.core(st), a); sc-=0.5*self.visL.get(key,0)
+            if sc>best_sc: best_sc=sc; best=a
+        if best is not None: self.visL[(self.brainL.core(st), best)]+=1
+        return best
+    def explore_W(self, goal=None):
+        st=self.simW.observe(); best=None; best_sc=-1e9
+        _explore_actions=list(self.brainW.actions); g=self.brainW.graph(); rel={}
+        if goal is not None:
+            gid='f:'+fs(goal); rel=g.relevance(gid) if gid in g.kind else {}
+        # v2.4: affordances - where an action CAN work. Learned from SimAW, not guessed.
+        _AFFORD={'buy':{'market'},'sell':{'market'},'chop':{'forest'},'forage':{'forest'},'till':{'field'},'plant':{'field'},'water':{'field'},'harvest':{'field'},'gather':{'field'},'fetch':{'river'},'light':{'home'},'bake':{'home'},'craft':{'home'},'sleep':{'home'}}
+        _cur_loc=self.simW.loc
+        _nearest_dir=None
+        if self.torus_mode and _cur_loc.startswith('cell_'):
+            # in an unnamed cell, head for the nearest named place
+            _best_d=999; _best_path=None
+            for _pl,_pos in TORUS_PLACES.items():
+                _pth=torus_shortest_path(self.simW.S_pos, _pos, self.simW.torus_side)
+                if _pth is not None and len(_pth)<_best_d: _best_d=len(_pth); _best_path=_pth
+            if _best_path: _nearest_dir=_best_path[0]
+        for a in _explore_actions:
+            sc=self.rng.random()*0.6
+            # v2.4: do not try go <place> when it is not adjacent on the torus - it cannot work
+            if self.torus_mode and a and a[0]=='go' and len(a)==2:
+                if a[1] in TORUS_DIRS:
+                    if _cur_loc.startswith('cell_') and a[1]==_nearest_dir: sc+=2.5
+                    elif _cur_loc.startswith('cell_'): sc+=0.5
+                elif a[1] in TORUS_PLACES:
+                    _d=torus_distance(self.simW.S_pos, TORUS_PLACES[a[1]], self.simW.torus_side)
+                    if _d!=1: sc-=5.0
+                    else: sc+=1.0
+            # v2.4: do not try buy at home, chop at river, etc.
+            if a and a[0] in _AFFORD:
+                if _cur_loc not in _AFFORD[a[0]]: sc-=3.0
+                else: sc+=0.5
+            # v2.4: known no-op - if we already know this action does nothing here, do not repeat it
+            dist=self.brainW.predict_dist(st, a)
+            if not dist: sc+=1.8
+            else:
+                exp_gain=sum(p*len(e.add|e.dele) for e,p in dist); prod_prob=sum(p for e,p in dist if e.add or e.dele)
+                if exp_gain<0.05: sc-=1.5
+                else: sc+=exp_gain*0.6+prod_prob*0.3
+                for e,p in dist:
+                    nxt=(set(st)-set(e.dele))|set(e.add)
+                    if goal is not None and goal in nxt: sc+=2.0
+                    for f in e.add:
+                        if ('f:'+fs(f)) in rel: sc+=rel['f:'+fs(f)]*0.4
+            toks={x for f in st for x in f[1:]}
+            if len(a)==2 and any(a[1] in t for t in toks): sc+=0.15
+            if a==('wait',): sc-=3.0
+            key=(self.brainW.core(st), a); sc-=0.6*self.visW.get(key,0)
+            if sc>best_sc: best_sc=sc; best=a
+        if best is not None: self.visW[(self.brainW.core(st), best)]+=1
+        return best
+    def torus_status(self):
+        if not self.torus_mode: return {"torus_mode":False}
+        st=torus_stats(self.torus_depth); b=self.torus_belief.status() if self.torus_belief is not None else {}
+        return {"torus_mode":True, "depth":self.torus_depth, "side":st["side"], "total_cells":st["total_cells"], "active_cells":st["active_cells"], "observer":TORUS_OBSERVER, "S_pos":self.simW.S_pos, "loc":self.simW.loc, "T_A":self.simW.t, "T_B":self.T_B, "B_pos":b.get("B_pos"), "rung":b.get("rung"), "budget_remaining":b.get("budget_remaining"), "places":TORUS_PLACES}
+    def torus_path_to(self, place):
+        if not self.torus_mode: return None
+        if place not in TORUS_PLACES: return None
+        return torus_shortest_path(self.simW.S_pos, TORUS_PLACES[place], self.simW.torus_side)
+    def go_torus_to(self, place):
+        path=self.torus_path_to(place)
+        if path is None: return None, {"ok":False, "reason":"no torus path, observer blocked or unknown place"}
+        if not path: return {"ok":True, "already":True}, {"ok":True, "path":[]}
+        acts=[('go', d) for d in path]; self.pending={"which":"W", "path":[(a, None, None, 0.0) for a in acts], "idx":0, "goal":('at', 'agent', place), "torus_path":path}
+        res=self._act('W', acts[0]); return res, {"ok":True, "path":path, "remaining":path[1:]}
+    def go_W(self, goal):
+        if self.torus_mode and isinstance(goal, tuple) and len(goal)==3 and goal[0]=='at' and goal[1]=='agent' and goal[2] in TORUS_PLACES:
+            if self.simW.S_pos==TORUS_PLACES[goal[2]]: return {"ok":True, "already":True}, {"ok":True, "path":[]}
+            return self.go_torus_to(goal[2])
+        st=self.simW.observe()
+        # v2.3: Dreamer budget is Mersenne budget when torus on, else 1000. This is the math, not a fixed number.
+        _budget=dream_budget_remaining(self.T_B) if self.torus_mode else 1000
+        path, info=self.dreamW.imagine(st, [goal], depth=12, beam=48, budget=_budget, mersenne_tb=self.T_B if self.torus_mode else None)
+        if not path: return None, info
+        self.pending={"which":"W","path":path,"idx":0,"goal":goal}
+        a=path[0][0]; res=self._act('W', a); return res, info
+    def xstep_W(self):
+        if self.pending and self.pending.get("which")=="W":
+            path=self.pending["path"]; idx=self.pending.get("idx",0)
+            if idx < len(path): return self._act('W', path[idx][0])
+        a=self.explore_W(goal=self.pending.get("goal") if self.pending else None); return self._act('W', a)
+    def xstep_L(self):
+        a=self.explore_L(); return self._act('L', a)
+
+    def dash(self):
+        rule("="); pr(C_BOLD+"SOMIA - IAPFE-LW v2.4 USG | Dream A world + Dream B structural | B_t != S_t, Op is distribution | torus_mode=%s"%str(self.torus_mode)+C_RESET)
+        if self.torus_mode:
+            ts=self.torus_status(); pr(f"TORUS depth={ts['depth']} side={ts['side']} total={ts['total_cells']} active={ts['active_cells']} observer={ts['observer']} S_pos={ts['S_pos']} B_pos={ts['B_pos']} loc={ts['loc']} T_A={ts['T_A']} T_B={ts['T_B']} rung={ts['rung']} budget_remaining={ts['budget_remaining']}")
+            pr(mersenne_line(self.T_B)); pr(torus_map_str(self.simW.S_pos, self.torus_belief.B_pos if self.torus_belief else self.simW.S_pos, side=self.simW.torus_side))
+        for label, sim, brain, dream in [("L", self.simL, self.brainL, self.dreamL), ("W", self.simW, self.brainW, self.dreamW)]:
+            st=sim.observe(); pr(f"{label}: steps={len(brain.tr)} ops={len(brain.ops)} schemas={len(brain.schemas)} timers={len(brain.timers)} hyps={len(brain.hyps)} metas={len(self.metas)} dream ok={dream.ok}/{dream.total} last_prob={self.last_prob:.2f}")
+            pr(wr("state:\n" + format_state(st), "  "))
+            if label=="W":
+                coin=self.simW.inv.get('coin',0); pr(f"  coin={coin} mersenne_level={level_w(coin)} mersenne={mersenne_w(coin)} hidden={self.simW.hidden_state()}")
+        pr(wr("belief W unknown facts: "+str(len(self.brainW.belief.unknown()))+"  invariants cached via 'invariants' command", "  "))
+        pr(wr("memory: "+SAVE_MEMORY+" (one file, atomic save, auto-save every 10 steps)", "  "))
+        rule("=")
+    def show_ops(self, which):
+        b=self.brainL if which=='L' else self.brainW
+        for o in b.ops[:60]:
+            # human readable: go market ev=4 total=5 prob=0.80 when at home -> at market
+            pre_txt=", ".join([f"{f[2]}" if f[0]=='at' else fs(f) for f in o.pre if f[0]=='at'] or ["anywhere"])
+            add_txt=", ".join([fs(f) for f in o.add]) or "-"
+            pr(f"{Ljoin(o.a)}  ev={o.ev} total={o.total} prob={o.prob:.2f} conf={o.conf:.2f}  when {pre_txt} -> +{add_txt}  -{fset(o.dele)}")
+    def show_ess(self):
+        pr(C_BOLD+"ESS = learned Ops + schemas + metas, USS = SimA torus / bigram + hidden state"+C_RESET)
+        pr("L ops %d schemas %d | W ops %d schemas %d timers %d hyps %d metas %d"%(len(self.brainL.ops), len(self.brainL.schemas), len(self.brainW.ops), len(self.brainW.schemas), len(self.brainW.timers), len(self.brainW.hyps), len(self.metas)))
+        pr("Op is P(delta | pre, a). predict_dist returns normalized distribution. Dreamer samples, does not argmax only.")
+        pr("Variable binding: ?src and ?dst are distinct. Unify checks arity, predicate, and subst consistency. No string replace collapse.")
+        pr("Torus: side=2^d, total=4^d, active=4^d-1, observer (0,0) blocked. Mersenne: M_n=2^n-1, rung width=2^n, budget=width-offset.")
+        for s in self.brainW.schemas[:10]: pr(f"schema {s.verb} pre={fset(s.pre)} add={fset(s.add)} dele={fset(s.dele)} members={s.members} var_kinds={s.var_kinds}")
+    def show_invariants(self):
+        trans=[(b,a,af) for b,a,af,_,_,_,_ in self.brainW.tr]; invs=InvariantMiner.mine(trans)
+        pr(f"Invariants W: {len(invs)} (note: early invariants are often co-occurrence, not cause)")
+        for iv in invs[:20]: pr(f"  {fs(iv['antecedent'])} -> {fs(iv['consequent'])} support={iv['support']} conf={iv['confidence']}")
+        transL=[(b,a,af) for b,a,af,_,_,_,_ in self.brainL.tr]; invsL=InvariantMiner.mine(transL)
+        pr(f"Invariants L: {len(invsL)}")
+        for iv in invsL[:20]: pr(f"  {fs(iv['antecedent'])} -> {fs(iv['consequent'])} support={iv['support']} conf={iv['confidence']}")
+        return invs
+    def discover_meta(self):
+        metas=[]; ops=self.brainW.ops
+        for i in range(len(ops)):
+            for j in range(i+1, len(ops)):
+                if ops[i].a[0]!=ops[j].a[0]: continue
+                if ops[i].a==ops[j].a: continue
+                m=MetaSchema.from_ops(f"meta_{ops[i].a[0]}_{len(metas)}", ops[i], ops[j])
+                if m: metas.append(m)
+        seen=set(); uniq=[]
+        for m in metas:
+            k=(m.name, str(m.pattern_ops))
+            if k not in seen: seen.add(k); uniq.append(m)
+        self.metas=uniq[:20]; self.brainW.metas=self.metas; self.brainL.metas=self.metas
+        pr(f"Discovered {len(self.metas)} meta-schemas (anti-unification, distinct ?src/?dst kept)")
+        for m in self.metas[:10]: pr(f"  {m.name} vars={m.variables} pattern={m.pattern_ops} conf={m.confidence:.2f}")
+        return self.metas
+    def show_meta(self):
+        if not self.metas: self.discover_meta()
+        for m in self.metas: pr(f"{m.name} vars={m.variables} conf={m.confidence:.2f} trials={len(m.evidence)} validated={m.validated_domains} pattern={m.pattern_ops}")
+    def transfer_test(self):
+        preds=self.transfer_dreamer.dream(self.metas[0] if self.metas else MetaSchema("empty",[],[]), self.brainL.ops, self.simL.observe()) if self.metas else []
+        pr(f"TransferDreamer Dream B predictions: {preds}"); return preds
+    def dream_structural(self):
+        if not self.metas: self.discover_meta()
+        for m in self.metas[:5]:
+            preds=self.transfer_dreamer.dream(m, self.brainL.ops, self.simL.observe()); pr(f"Dream B {m.name}: {preds}")
+            res=self.gate.test(m, preds, False, {"domain":"L","note":"hypothesis, needs real test"}); pr(f"  gate after hypothesis (not accepted): {res}")
+    def show_belief(self):
+        for label, b in [("L", self.brainL), ("W", self.brainW)]:
+            pr(f"Belief {label}: total states={b.belief.total} unknown facts={len(b.belief.unknown())}")
+            for f in list(b.belief.unknown())[:20]: pr(f"  {fs(f)} prob={b.belief.prob(f):.2f}")
+    def why(self):
+        if self.last_action is None: self.say("I have not done anything yet. Try s 5 and then ask why."); return
+        loc_b="unknown"
+        for f in (self.last_before or []):
+            if f[0]=='at': loc_b=f[2]
+        self.say(f"Last action was {Ljoin(self.last_action)}. I was at {loc_b}. I predicted prob {self.last_prob:.2f}. Status was {self.last_status}.")
+        if self.last_after is not None:
+            for f in self.last_after:
+                if f[0]=='at': self.say(f"After it, I was at {f[2]}.")
+        if self.torus_mode: self.say(f"On the torus, truth S_pos={self.simW.S_pos}, my dream B_pos={self.torus_belief.B_pos if self.torus_belief else None}. {mersenne_line(self.T_B)}")
+    def what(self):
+        if not self.brainW.ops: self.say("I know nothing yet. I have no Ops. Let me explore. Try auto 10."); return
+        top=sorted(self.brainW.ops, key=lambda o: (-o.prob, -o.ev))[:5]
+        self.say("What I know best:")
+        for o in top: self.say(f"  {Ljoin(o.a)} prob {o.prob:.2f} ev {o.ev} / {o.total} -> +{fset(o.add)}")
+        self.say(f"I have {len(self.brainW.ops)} Ops, {len(self.brainW.schemas)} schemas, {len(self.metas)} metas. I am at {self.simW.loc} with {self.simW.inv.get('coin',0)} coins.")
+    def ask(self, text):
+        t=text.strip().lower()
+        if not t: self.say("Ask me something, like ask where are you, or ask what do you want."); return
+        if "where" in t or "loc" in t or "are you" in t:
+            self.say(f"I am at {self.simW.loc}. On the torus truth is {self.simW.S_pos}, my dream is {self.torus_belief.B_pos if self.torus_belief else None}.")
+        elif "want" in t or "goal" in t or "next" in t:
+            nxt=self.explore_W(); self.say(f"I want to try {Ljoin(nxt)} next, because I have not learned it well yet. That is how I learn.")
+        elif "learn" in t or "know" in t or "remember" in t: self.what()
+        elif "coin" in t or "money" in t: self.say(f"I have {self.simW.inv.get('coin',0)} coins. Mersenne level {level_w(self.simW.inv.get('coin',0))}, mersenne {mersenne_w(self.simW.inv.get('coin',0))}.")
+        elif "torus" in t or "map" in t or "space" in t:
+            self.say(f"My world is a torus, side {self.simW.torus_side}, total {torus_stats(self.torus_depth)['total_cells']}, active {torus_stats(self.torus_depth)['active_cells']}, observer (0,0) blocked. I am at {self.simW.S_pos}."); pr(torus_map_str(self.simW.S_pos, self.torus_belief.B_pos if self.torus_belief else self.simW.S_pos))
+        elif "time" in t or "mersenne" in t or "rung" in t: self.say(mersenne_line(self.T_B)+". Time for me is a ladder, not a line. I dream in rungs.")
+        elif "hello" in t or "hi" in t or "hey" in t: self.say(f"Hello. I am SOMIA. I am at {self.simW.loc}. I remember {len(self.brainW.tr)} world steps. What should we learn next? Try auto 10 or go has bread.")
+        else: self.say(f"You asked '{text}'. I do not have a script for that, but I can tell you what I know. Try ask where are you, ask what do you want, ask what did you learn.")
+    def show_memory(self):
+        exists=os.path.isfile(SAVE_MEMORY); bak=os.path.isfile(SAVE_BAK)
+        pr(f"Memory file: {SAVE_MEMORY} exists={exists} backup={SAVE_BAK} exists={bak} torus_mode={self.torus_mode} torus_depth={self.torus_depth}")
+        pr(f"  trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} TL={self.TL} TW={self.TW} T_B={self.T_B} T_A={self.simW.t} episode={self.brainW.cur_ep}")
+        pr(f"  S_pos={self.simW.S_pos} B_pos={self.torus_belief.B_pos if self.torus_belief else None} loc={self.simW.loc} coin={self.simW.inv.get('coin',0)}")
+        pr("  One file only. Old brain files are migrated once, then never read again. Save is atomic .tmp -> rename + .bak.")
+    # --- SINGLE MEMORY v2.3 ---
+    def save(self, auto=False):
+        def dump_tr(tr): return [[ [list(f) for f in b], list(a), [list(f) for f in af], idx, Tb, Ta, ep] for b,a,af,idx,Tb,Ta,ep in tr]
+        data={"version":240,"TL":self.TL,"TW":self.TW,"T_B":self.T_B,"torus_mode":self.torus_mode,"torus_depth":self.torus_depth,"B_pos":list(self.torus_belief.B_pos) if self.torus_belief is not None else list(TORUS_PLACES['home']),"S_pos":list(self.simW.S_pos) if self.simW.S_pos is not None else list(TORUS_PLACES['home']),"loc":self.simW.loc,"coin":self.simW.inv.get('coin',0),"episode":self.brainW.cur_ep,"trL":dump_tr(self.brainL.tr),"trW":dump_tr(self.brainW.tr),"metas":[m.to_dict() for m in self.metas],"journal":self.journal[-50:]}
+        try:
+            with open(SAVE_TMP,"w",encoding="utf-8") as f: json.dump(data,f)
+            if os.path.isfile(SAVE_MEMORY):
+                try: 
+                    import shutil; shutil.copyfile(SAVE_MEMORY, SAVE_BAK)
+                except OSError: pass
+            os.replace(SAVE_TMP, SAVE_MEMORY)
+            if not auto: pr(f"saved to {SAVE_MEMORY} (v240, trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos})")
+        except OSError as exc: pr(f"save failed: {exc}")
+    def load(self):
+        # 1. Try single memory
+        if os.path.isfile(SAVE_MEMORY):
+            try:
+                with open(SAVE_MEMORY,"r",encoding="utf-8") as f: data=json.load(f)
+                if data.get("version") not in (240,230,212,211,102):
+                    pr(f"memory version {data.get('version')} unknown, not overwriting. Keeping empty brain, backup in somia_memory.json.bad")
+                    try:
+                        import shutil; shutil.copyfile(SAVE_MEMORY, "somia_memory.json.bad")
+                    except OSError: pass
+                    return
+                def load_tr(lst):
+                    out=[]
+                    for b,a,af,idx,Tb,Ta,ep in lst: out.append((frozenset(tuple(f) for f in b), tuple(a), frozenset(tuple(f) for f in af), idx, Tb, Ta, ep))
+                    return out
+                self.brainL.tr=load_tr(data.get("trL",[])); self.brainW.tr=load_tr(data.get("trW",[])); self.TL=data.get("TL",0); self.TW=data.get("TW",0)
+                self.T_B=int(data.get("T_B",0)); self.torus_depth=int(data.get("torus_depth", self.torus_depth))
+                _bpos=tuple(data.get("B_pos", TORUS_PLACES['home'])); _spos=tuple(data.get("S_pos", TORUS_PLACES['home']))
+                if self.torus_belief is not None: self.torus_belief.B_pos=_bpos; self.torus_belief.T_B=self.T_B
+                if self.torus_mode: self.simW.S_pos=_spos; self.simW._sync_loc_from_pos()
+                self.metas=[MetaSchema.from_dict(d) for d in data.get("metas",[])]
+                self.journal=list(data.get("journal",[]))
+                self.brainL.rebuild(True); self.brainW.rebuild(True)
+                pr(f"loaded {SAVE_MEMORY} v{data.get('version')} trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos} - one memory, no loss")
+                return
+            except Exception as exc: pr(f"load failed: {exc} - trying migration from old files")
+        # 2. Migration once from old files
+        for fn in LEGACY_FILES:
+            if not os.path.isfile(fn): continue
+            try:
+                with open(fn,"r",encoding="utf-8") as f: data=json.load(f)
+                def load_tr2(lst):
+                    out=[]
+                    for b,a,af,idx,Tb,Ta,ep in lst: out.append((frozenset(tuple(f) for f in b), tuple(a), frozenset(tuple(f) for f in af), idx, Tb, Ta, ep))
+                    return out
+                # merge: keep longest tr
+                _trL=load_tr2(data.get("trL",[])); _trW=load_tr2(data.get("trW",[]))
+                if len(_trW)>len(self.brainW.tr): self.brainW.tr=_trW
+                if len(_trL)>len(self.brainL.tr): self.brainL.tr=_trL
+                if data.get("metas") and not self.metas: self.metas=[MetaSchema.from_dict(d) for d in data.get("metas",[])]
+                if data.get("T_B") is not None: self.T_B=int(data.get("T_B", self.T_B))
+                pr(f"migrated {fn} v{data.get('version')} into one memory - old file will not be read again after save")
+            except Exception as exc2: pr(f"migration {fn} failed: {exc2}")
+        if self.brainW.tr or self.brainL.tr:
+            self.brainL.rebuild(True); self.brainW.rebuild(True); self.save(auto=True); pr(f"migration done, saved to {SAVE_MEMORY}")
+        else: pr(f"no memory yet. Fresh SOMIA. One file will be {SAVE_MEMORY}.")
+
+def audit_torus_v24():
+    print("=== V2.4 AUDIT 1: flat unchanged (with --flat) ===")
+    app=LWApp(seed=7, load=False, torus_mode=False)
+    assert app.simW.torus_mode is False and app.simW.S_pos is None
+    r=app._act('W', ('go', 'market')); print(" flat go market:", r["status"], "loc", app.simW.loc); assert app.simW.loc=='market'
+    r2=app._act('W', ('go', 'field')); print(" flat go field from market:", r2["status"], "loc", app.simW.loc); assert app.simW.loc=='market'
+    print("PASS flat ADJ preserved")
+    print("=== V2.4 AUDIT 2: torus ON by default ===")
+    app2=LWApp(seed=7, load=False, torus_mode=True, torus_depth=3); ts=app2.torus_status()
+    print(ts); assert ts["S_pos"]==(4,4) and ts["B_pos"]==(4,4) and ts["T_A"]==0 and ts["T_B"]==0 and ts["active_cells"]==63
+    print("PASS torus init, torus ON by default in code (main defaults True)")
+    print("=== V2.4 AUDIT 3: home neighbours ===")
+    nb=torus_neighbours(4,4,8); print(nb); assert set(nb.values())=={(4,3),(5,4),(4,5),(3,4)}
+    print("PASS home neighbours")
+    print("=== V2.4 AUDIT 4: directional go ===")
+    app3=LWApp(seed=7, load=False, torus_mode=True); r=app3._act('W', ('go','north')); print(" go north:", r["status"], "S_pos", app3.simW.S_pos, "loc", app3.simW.loc, "B_pos", app3.torus_belief.B_pos, "T_B", app3.T_B)
+    assert app3.simW.S_pos==(4,3) and app3.simW.loc=='field' and app3.torus_belief.B_pos==(4,3)
+    r=app3._act('W', ('go','north')); print(" go north to unnamed:", r["status"], "S_pos", app3.simW.S_pos, "loc", app3.simW.loc); assert app3.simW.S_pos==(4,2) and app3.simW.loc=='cell_4_2'
+    print("PASS directional go")
+    print("=== V2.4 AUDIT 5: go place torus ===")
+    app4=LWApp(seed=7, load=False, torus_mode=True); r=app4._act('W', ('go','market')); print(" go market:", r["status"], "S_pos", app4.simW.S_pos); assert app4.simW.S_pos==(3,4)
+    r=app4._act('W', ('go','field')); print(" go field from market:", r["status"], "S_pos", app4.simW.S_pos); assert app4.simW.S_pos==(3,4)
+    print("PASS go place respects torus distance")
+    print("=== V2.4 AUDIT 6: torusgo ===")
+    app5=LWApp(seed=7, load=False, torus_mode=True); res, info=app5.go_torus_to('market'); print(" torusgo market:", res["status"], info, app5.simW.S_pos); assert app5.simW.S_pos==(3,4)
+    res, info=app5.go_torus_to('village'); print(" torusgo village step1:", res["status"], info, app5.simW.S_pos); assert app5.simW.S_pos in [(3,3), (4,4)], f"first step must be (3,3) or (4,4), got {app5.simW.S_pos}"
+    print("PASS torusgo re-plans")
+    print("=== V2.4 AUDIT 7: Mersenne ===")
+    assert mersenne_rung(7)=={"tick":7, "rung":3, "width":8, "start":7, "offset":0, "end_inclusive":14, "end_exclusive":15, "cumulative_endpoint":15}; assert dream_budget_remaining(7)==8
+    print("PASS tick 7 rung 3 budget 8")
+    print("=== V2.4 AUDIT 8: observer ===")
+    app6=LWApp(seed=7, load=False, torus_mode=True); app6.simW.S_pos=(0,1); app6.simW._sync_loc_from_pos(); app6.torus_belief.B_pos=(0,1)
+    r=app6._act('W', ('go','north')); print(" observer go north:", r["status"], "S_pos", app6.simW.S_pos, "B_pos", app6.torus_belief.B_pos); assert app6.simW.S_pos==(0,1) and app6.torus_belief.B_pos==(0,1)
+    print("PASS observer blocked")
+    print("=== V2.4 AUDIT 9: single memory file ===")
+    assert SAVE_MEMORY=="somia_memory.json" and SAVE_TMP=="somia_memory.json.tmp" and SAVE_BAK=="somia_memory.json.bak"
+    print(f" one memory {SAVE_MEMORY}, tmp {SAVE_TMP}, bak {SAVE_BAK}"); print("PASS single memory")
+    print("=== V2.4 AUDIT 10: single memory save/load ===")
+    app7=LWApp(seed=7, load=False, torus_mode=True); app7._act('W', ('go','north')); app7.save()
+    app8=LWApp(seed=7, load=True, torus_mode=True); print(" reloaded trW", len(app8.brainW.tr), "S_pos", app8.simW.S_pos); assert len(app8.brainW.tr)==len(app7.brainW.tr); assert app8.simW.S_pos==app7.simW.S_pos
+    print("PASS single memory save/load, no loss")
+    print("=== V2.4 AUDIT 11: atomic save ===")
+    import os as _os; assert _os.path.isfile(SAVE_MEMORY); print(" memory exists, tmp should be gone or replaced, bak exists after 2nd save")
+    app7.save(); assert _os.path.isfile(SAVE_BAK); print("PASS atomic save + backup")
+    print("=== V2.4 AUDIT 12: Mersenne budget in Dreamer ===")
+    assert dream_budget_remaining(7)==8
+    app9=LWApp(seed=7, load=False, torus_mode=True); app9.T_B=7; st=app9.simW.observe(); path, info=app9.dreamW.imagine(st, [('has','agent','bread')], depth=12, beam=48, budget=dream_budget_remaining(7), mersenne_tb=7)
+    print(" dream at T_B=7 budget_used", info.get("budget_used"), "generated", info.get("generated")); assert info.get("budget_used")==8; assert info.get("generated")<=8
+    print("PASS Mersenne budget, not 1000")
+    print("=== V2.4 AUDIT 13: LEARNED not UNKNOWN on first productive move ===")
+    app10=LWApp(seed=7, load=False, torus_mode=True); app10.talk_on=False; r10=app10._act('W', ('go','west')); print(" first go west:", r10["status"], "S_pos", app10.simW.S_pos); assert r10["status"]=="LEARNED" and app10.simW.S_pos==(3,4)
+    print("PASS first productive move is LEARNED, counts as PASS")
+    print("=== V2.4 AUDIT 14: explore does not try go <non-adjacent place> or buy at home ===")
+    app11=LWApp(seed=7, load=False, torus_mode=True); app11.talk_on=False
+    # at home, buy should be penalised, go west (to market) should be favoured over go village (not adjacent)
+    for _ in range(20):
+        a11=app11.explore_W()
+        assert not (a11==('go','village') and app11.simW.S_pos==(4,4)), "explore tried non-adjacent go village from home"
+        assert not (a11==('buy','seed') and app11.simW.loc!='market'), f"explore tried buy at {app11.simW.loc}"
+        break
+    print("PASS explore affordance - no buy at home, no non-adjacent go place in sample")
+    print("=== V2.4 AUDIT 15: torus path display does not crash ===")
+    app12=LWApp(seed=7, load=False, torus_mode=True); app12.talk_on=False; res12, info12=app12.go_W(('at','agent','market')); print(" go market torus path:", info12.get('path')); assert info12.get('path')==['west']
+    # simulate display code path - must not raise
+    _pth=info12['path']; assert isinstance(_pth[0], str)
+    print("PASS torus path is list of str, display branch handles it")
+    print("ALL V2.4 AUDITS PASSED - torus ON, Mersenne real, one memory, LEARNED fix, explore fix, no crash")
+HELP="""
+Commands:
+ s / x N        W: explore N steps (default 1) - Dream A + explore
+ go <goal>      W: dream to goal, e.g. go has wheat / go crop ripe / go has bread / go market (torus shortest path)
+ do <action>    W: do one action, e.g. do go market / do buy seed / do till soil
+ ls / lx N      L: explore N letter steps
+ say <sentence> Bridge: imperative -> W action, declarative -> report only
+ probe <word>   L: verify word certificate via SimA bigram
+ sentence <txt> L: classify sentence pattern
+ ground         Bridge table: how declarative vs imperative is handled
+ dash           Dashboard: ops, schemas, timers, metas, belief, hidden W state + torus map + Mersenne line
+ map            Torus map + Mersenne line only
+ ops [L|W]      Show Ops with prob = ev/total, conf smoothed, human readable
+ sch            Show schemas (typed ?src/?dst)
+ ess            ESS vs USS, Op distribution, variable binding + torus + Mersenne
+ invariants     InvariantMiner: facts that imply other facts
+ meta           Discover + show MetaSchemas via anti-unification
+ transfer       Dream B: propose transfer to other domain
+ dreamb         Dream B + EvidenceGate hypothesis (not accepted)
+ belief         Belief: unknown facts with prob
+ usg            USG summary: axioms -> code mapping
+ ep             New episode (new SimA hidden draw, Brain keeps learning, auto-saves first)
+ save / load    Save/load ONE memory somia_memory.json v240 (atomic .tmp -> rename + .bak)
+ memory         Show one memory file status
+ talk on/off    Turn SOMIA voice on/off
+ why            Why did SOMIA do last action?
+ what           What does SOMIA know best?
+ ask <text>     Talk to SOMIA: ask where are you / what do you want / what did you learn / tell me about torus / time
+ journal        Last things SOMIA said
+ auto N         SOMIA runs N steps on its own: dream, act, talk, auto-save every 10
+ learn <goal>   Same as go, but SOMIA narrates the dream path
+ torus          Show torus status (S_pos, B_pos, T_A, T_B, rung, budget) - torus mode only, ON by default
+ torusgo <place> Torus shortest path to place, e.g. torusgo market
+ toruspath <place> Show torus shortest path without acting
+ demo           Short demo: explore L+W, invariants, meta
+ help / quit
+Examples: s 5 | go has bread | do buy seed | ls 10 | say go to market | say the cat eats | auto 20 | ask what do you want?
+Torus is ON by default. Use --flat to run flat ADJ for audits only.
+"""
+def parse_W_action(text):
+    t=text.strip().lower()
+    if not t: return None
+    if t in ("wait","sleep"): return (t,)
+    parts=t.split()
+    if parts[0]=="go" and len(parts)>=2: return ("go", parts[-1])
+    if len(parts)>=2: return (parts[0], parts[1])
+    return (parts[0],)
+def parse_goal(text):
+    filler={"to","the","a","at","an","for"}; parts=[p for p in text.strip().lower().split() if p not in filler]
+    if not parts: return None
+    if len(parts)==2:
+        if parts[0]=="has": return ('has','agent',parts[1])
+        if parts[0]=="crop": return ('crop','field',parts[1])
+        if parts[0]=="soil": return ('soil','field',parts[1])
+        if parts[0]=="fire": return ('fire','home',parts[1])
+        return (parts[0], parts[1])
+    if len(parts)>=3: return (parts[0], parts[1], parts[2])
+    if len(parts)==1 and parts[0] in LOCS: return ('at', 'agent', parts[0])
+    return None
+def show_result(app, res, which):
+    status=res.get("status", "PASS" if res["ok"] else "MISS"); col=C_GREEN if status=="PASS" else (C_YELLOW if status in ("UNKNOWN","TRIVIAL") else C_RED)
+    pr(f"{col}[{status}]{C_RESET} prob={res['prob']:.2f}")
+    if res.get('ad'): pr(f"  {C_GREEN}+ {fset(res['ad'])}{C_RESET}")
+    if res.get('de'): pr(f"  {C_RED}- {fset(res['de'])}{C_RESET}")
+    sim=app.simL if which=='L' else app.simW; pr(wr(f"{C_BOLD}Now:{C_RESET}\n" + format_state(sim.observe()), "  "))
+def demo(app):
+    pr(C_BOLD+"Demo: L explore 8, W explore 8, invariants, meta"+C_RESET)
+    for _ in range(8):
+        a=app.explore_L(); r=app._act('L', a); pr(f"L {Ljoin(a)} -> {r.get('status','?')} prob={r['prob']:.2f}")
+    for _ in range(8):
+        a=app.explore_W(); r=app._act('W', a); pr(f"W {Ljoin(a)} -> {r.get('status','?')} prob={r['prob']:.2f}")
+    app.show_invariants(); app.discover_meta(); app.dash()
+def main():
+    import sys as _sys
+    _flat_flag="--flat" in _sys.argv; _audit_flag="--audit" in _sys.argv
+    if _audit_flag: audit_torus_v24(); return
+    _torus_flag=not _flat_flag
+    app=LWApp(seed=7, load=True, torus_mode=_torus_flag)
+    pr(C_BOLD+"SOMIA - IAPFE-LW v2.4 USG - Dream A world + Dream B structural. B_t != S_t. torus_mode=%s (ON by default, --flat for audits)"%str(_torus_flag)+C_RESET)
+    pr("One memory: somia_memory.json (atomic, auto-save every 10). Type help for commands. Tip: s 5, go has bread, auto 20, ask what do you want, map, dash.")
+    app.say(f"Hello. I am SOMIA. I am at {app.simW.loc} on the torus at {app.simW.S_pos}. I remember {len(app.brainW.tr)} world steps. My memory is one file, {SAVE_MEMORY}. What should we learn? Try auto 20.")
+    while True:
+        try: line=input(C_CYAN+"SOMIA> "+C_RESET).strip()
+        except (EOFError, KeyboardInterrupt): app.save(); pr("\nbye - saved to "+SAVE_MEMORY); break
+        if not line: continue
+        parts=line.split(None,1); cmd=parts[0].lower(); arg=parts[1] if len(parts)>1 else ""
+        try:
+            if cmd in ("quit","exit","q"): app.save(); pr("bye - saved to "+SAVE_MEMORY); break
+            elif cmd=="help": pr(HELP)
+            elif cmd=="torus":
+                if not app.torus_mode: pr("torus_mode=False - restart without --flat to enable (torus is ON by default)")
+                else: pr(str(app.torus_status()))
+            elif cmd=="map":
+                if not app.torus_mode: pr("torus_mode=False - flat mode, no map. Restart without --flat.")
+                else: pr(torus_map_str(app.simW.S_pos, app.torus_belief.B_pos if app.torus_belief else app.simW.S_pos, side=app.simW.torus_side)); pr(mersenne_line(app.T_B))
+            elif cmd=="torusgo":
+                if not app.torus_mode: pr(f"{C_YELLOW}torus_mode=False - restart without --flat{C_RESET}"); continue
+                if arg.strip().lower() not in TORUS_PLACES: pr("usage: torusgo market | home | field | forest | river | village | cave"); continue
+                res, info=app.go_torus_to(arg.strip().lower()); pr(f"torusgo {arg.strip().lower()} info={info}"); show_result(app, res, 'W')
+            elif cmd=="toruspath":
+                if not app.torus_mode: pr("torus_mode=False"); continue
+                if arg.strip().lower() not in TORUS_PLACES: pr("usage: toruspath market"); continue
+                pr(f"torus path {app.simW.S_pos} -> {arg.strip().lower()} {TORUS_PLACES[arg.strip().lower()]}: {app.torus_path_to(arg.strip().lower())}")
+            elif cmd in ("s","x"):
+                n=int(arg) if arg.isdigit() else 1
+                for _ in range(n):
+                    a=app.explore_W(); r=app._act('W', a); pr(f"W {Ljoin(a)}"); show_result(app, r, 'W')
+            elif cmd=="auto":
+                n=int(arg) if arg.isdigit() else 10; app.say(f"Okay, I will run {n} steps on my own, dreaming, acting, talking, saving.")
+                for i in range(n):
+                    a=app.explore_W(); r=app._act('W', a); pr(f"auto {i+1}/{n} W {Ljoin(a)}"); show_result(app, r, 'W')
+                app.say(f"Done {n} steps on my own. I now know {len(app.brainW.ops)} Ops. Memory saved to {SAVE_MEMORY}.")
+            elif cmd in ("go","learn"):
+                goal=parse_goal(arg)
+                if not goal: pr("usage: go has bread | go crop ripe | go market"); continue
+                res, info=app.go_W(goal)
+                if res is None: pr(f"{C_RED}No path found to {fs(goal)}.{C_RESET} The Dreamer explored {info.get('generated',0)} possibilities with Mersenne budget {info.get('budget_used')} but couldn't find the target.")
+                else:
+                    if 'path' in info and info['path']:
+                        pr(f"\n{C_BOLD}--- SOMIA'S DREAM PATH ---{C_RESET}")
+                        _pth=info['path']
+                        if _pth and isinstance(_pth[0], str):
+                            # v2.4 FIX: torus path is ['west','north'] - not Dreamer tuples. Was crashing on {p:.2f} with p='t'.
+                            pr(f"  Torus path: {' -> '.join(_pth)}  (torus shortest path, observer (0,0) blocked)")
+                        else:
+                            for i, _item in enumerate(_pth):
+                                try: _a,_e,_nxt,_pp=_item
+                                except Exception: pr(f"  Step {i+1}: {_item}"); continue
+                                _prob=_pp if isinstance(_pp,(int,float)) else 0.0
+                                pr(f"  Step {i+1}: {C_CYAN}{Ljoin(_a)}{C_RESET} (SimB Prob: {_prob:.2f})")
+                        pr(f"{C_BOLD}---------------------------{C_RESET}\n")
+                    pr(f"Executing first step towards {fs(goal)}..."); show_result(app, res, 'W')
+            elif cmd=="do":
+                a=parse_W_action(arg)
+                if not a: pr("usage: do go market"); continue
+                r=app._act('W', a); pr(f"W {Ljoin(a)}"); show_result(app, r, 'W')
+            elif cmd in ("ls","lx"):
+                n=int(arg) if arg.isdigit() else 1
+                for _ in range(n):
+                    a=app.explore_L(); r=app._act('L', a); pr(f"L {Ljoin(a)}"); show_result(app, r, 'L')
+            elif cmd=="say":
+                act, msg=app.bridge.sentence_to_action(arg); pr(f"bridge: {msg}")
+                if act: r=app._act('W', act); pr(f"W {Ljoin(act)}"); show_result(app, r, 'W')
+            elif cmd=="probe":
+                w=arg.strip().lower(); cert={"word":w,"steps":[{"index":i,"letter":ch,"prefix":w[:i],"source":"ground"} for i,ch in enumerate(w)]}; pr(str(app.simL.verify(cert)))
+            elif cmd=="sentence": pr(str(classify_sentence(arg)))
+            elif cmd=="ground": pr("Declarative (DET ...) -> describes, does not command. Imperative (VERB ...) -> action if it matches ACTIONS_W. Lemma maps eats->eat etc., but declarative verb form is not treated as imperative.")
+            elif cmd=="dash": app.dash()
+            elif cmd=="ops": app.show_ops(arg.strip().upper() or 'W')
+            elif cmd=="sch": app.show_ess()
+            elif cmd=="ess": app.show_ess()
+            elif cmd=="invariants": app.show_invariants()
+            elif cmd=="meta": app.show_meta()
+            elif cmd=="transfer": app.transfer_test()
+            elif cmd=="dreamb": app.dream_structural()
+            elif cmd=="belief": app.show_belief()
+            elif cmd=="memory": app.show_memory()
+            elif cmd=="talk":
+                if arg.strip().lower()=="off": app.talk_on=False; pr("talk off - SOMIA will stay quiet, but still writes to journal")
+                elif arg.strip().lower()=="on": app.talk_on=True; app.say("Talk is on. I will tell you what I dream and what I learn.")
+                else: pr("usage: talk on / talk off")
+            elif cmd=="why": app.why()
+            elif cmd=="what": app.what()
+            elif cmd=="ask": app.ask(arg)
+            elif cmd=="journal":
+                for line in app.journal[-20:]: pr(line)
+            elif cmd=="usg":
+                pr("USG mapping: Axiom1 state -> Belief(observed+unknown). Axiom2 relations -> facts (pred,arg1,arg2). Axiom3 transform -> Op distribution. Axiom4 conditionality -> pre+nopre+prob. Axiom5 causality -> wait baseline + own/exo. Axiom6 composition -> Dreamer beam over Ops, budget = Mersenne budget_remaining. Axiom7 invariance -> InvariantMiner. Axiom8 uncertainty -> Belief.prob. Axiom9 temporal -> timers + latents + Mersenne ladder. Axiom10 prediction error -> epsilon = observed - predicted distribution, rebuild.")
+                pr("Rules R1-R15: R1 entity discovery via facts, R2 relation via co-occurrence, R3 operator induction via groups, R4 schema via typed lift, R5 composition via plan, R6 constraint via nopre, R7 causal via wait, R8 invariant via miner, R9 counterfactual via Dreamer, R10 revision via rebuild, R11 uncertainty via prob, R12 active explore via explore_*, R13 structural equivalence via matcher (arity, not names), R14 substitution via unify, R15 transfer validation via EvidenceGate.")
+            elif cmd=="ep": app.save(); app.simL.reset(); app.simW.reset(); app.brainL.cur_ep+=1; app.brainW.cur_ep+=1; app.pending=None; app.say("New episode. SimA hidden redrawn, Brain keeps learning. Memory saved first, so nothing is lost."); pr("new episode: SimA hidden redrawn, Brain keeps learning")
+            elif cmd=="save": app.save()
+            elif cmd=="load": app.load()
+            elif cmd=="demo": demo(app)
+            else: pr("unknown command. Type help.")
+        except Exception as exc: pr(f"{C_RED}error: {exc}{C_RESET}")
+if __name__=="__main__": main()

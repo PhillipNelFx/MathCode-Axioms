@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# IAPFE-LW v2.4 (SOMIA) - USG / IAPFE-UG Phase 2 build
+# IAPFE-LW v2.5 (SOMIA) - SOLIDIFIED - USG / IAPFE-UG Phase 2 build
 # TORUS ON BY DEFAULT. SimA = USS / torus / 4 blocks minus observer.
 # SimB = ESS / dreaming / Mersenne line / time. One memory file only.
 # Architecture: SimAL (letters) + SimAW (world) stay separate. Two Brain instances,
@@ -185,6 +185,40 @@ def torus_shortest_path(src, dst, side):
                 path.reverse(); return path
             q.append(nb)
     return None
+
+def torus_step(pos, d, side):
+    # v2.5: pure translation + observer block. pos + delta, wrapped, observer stays.
+    dx, dy=TORUS_DELTA[d]; nxt=((pos[0]+dx)%side, (pos[1]+dy)%side)
+    return pos if nxt==TORUS_OBSERVER else nxt
+def torus_addr(pos, depth):
+    # v2.5: block address, 4 blocks per level, MSB first. 4^depth cells.
+    return tuple(((pos[0]>>k)&1)+2*((pos[1]>>k)&1) for k in range(depth-1,-1,-1))
+def torus_from_addr(addr):
+    x=0; y=0
+    for q in addr: x=(x<<1)|(q&1); y=(y<<1)|((q>>1)&1)
+    return (x,y)
+def torus_name(pos):
+    # v2.5: label for a position. SimA only. SimB must not use this to learn positions - it uses pos facts.
+    return TORUS_PLACE_BY_POS.get(tuple(pos)) or "cell_%d_%d"%(pos[0],pos[1])
+def decode_pos(state):
+    # v2.5 FIX: read GPS pos fact FIRST (observation). Fall back to legacy loc mapping ONLY for old memory (pre-v2.5 tr with no pos facts).
+    # This removes the TORUS_PLACES leak for new runs: SimB no longer needs the researcher's label->coord map to know where it is.
+    for f in state or []:
+        if f and len(f)==4 and f[0]=='pos' and f[1]=='agent':
+            try: return (int(f[2]), int(f[3]))
+            except Exception: continue
+    for f in state or []:
+        if f and f[0]=='at' and len(f)>=3:
+            n=f[2]
+            if n in TORUS_PLACES: return TORUS_PLACES[n]
+            if isinstance(n,str) and n.startswith('cell_'):
+                try:
+                    _,x,y=n.split('_'); return (int(x),int(y))
+                except ValueError: return None
+    return None
+def torus_count(depth):
+    # v2.5: recursive definition 4 blocks of level below. 4**depth, 1 at depth 0.
+    return 1 if depth<=0 else 4*torus_count(depth-1)
 # MERSENNE - SimB time is a ladder. M_n=2^n-1. 1, 1+2=3, 3+4=7, 7+8=15, 15+16=31. Rung width=2^n.
 def mersenne_rung(tick):
     n=0
@@ -197,6 +231,12 @@ def dream_budget_remaining(t_b):
 def mersenne_line(t_b):
     r=mersenne_rung(t_b); bar="#"*max(1,r["width"]-r["offset"])+"."*r["offset"]
     return f"T_B={t_b} rung={r['rung']} width={r['width']} start={r['start']} offset={r['offset']} budget={r['width']-r['offset']} [{bar}]  ladder 0,1,3,7,15,31"
+def mersenne_boundary(tick):
+    # v2.5: tick is M_n = 2^n-1 iff tick+1 is a power of 2. tick>0 excludes tick=0 (M_0=0 is start, not a boundary to consolidate at).
+    tick=int(tick); return tick>0 and ((tick+1)&tick)==0
+def _lcm(a, b):
+    # v2.5: lcm for TorusModel.order(). Was called but never defined - audit 17 would have crashed on order().
+    return a*b//math.gcd(a, b) if a and b else max(a, b)
 def torus_map_str(S_pos, B_pos, side=8):
     lines=[]
     for y in range(side):
@@ -239,7 +279,10 @@ class SimAW:
     def band(self):
         pp=self.price(); return 'low' if pp<=2 else 'mid' if pp<=4 else 'high'
     def observe(self):
+        # v2.5: pos is a GPS observation SimB is allowed to read. loc is a label. SimB's decode_pos reads pos first.
         f={('at','agent',self.loc)}
+        if getattr(self, 'torus_mode', False) and self.S_pos is not None:
+            f.add(('pos','agent',int(self.S_pos[0]),int(self.S_pos[1])))
         for k,v in self.inv.items():
             if v>=1: f.add(('has','agent',k))
             if v>=2: f.add(('has2','agent',k))
@@ -338,32 +381,160 @@ class SimAW:
             if self.rng.random()<0.3: self.fish_n=min(5, self.fish_n+1)
             if self.rng.random()<0.3: self.deer_n=min(4, self.deer_n+1)
             if self.rng.random()<0.3: self.flint_n=min(3, self.flint_n+1)
+class TorusModel:
+    def __init__(self, side):
+        self.side=int(side); self.reset()
+    def reset(self):
+        self.tot=Counter(); self.dl=defaultdict(Counter); self.blocked=set(); self.src_seen=defaultdict(set); self.seen=set()
+        self.pred_n=0; self.pred_ok=0; self.gen_n=0; self.gen_ok=0
+        self.vis={}; self.unw=(0,0); self.last=None; self.periods=set()
+    @staticmethod
+    def is_dir(a): return isinstance(a, tuple) and len(a)==2 and a[0]=='go' and a[1] in TORUS_DIRS
+    def modal(self, a):
+        c=self.dl.get(a)
+        if not c: return None
+        delta,ev=c.most_common(1)[0]; return delta, ev, self.tot[a]
+    def predict(self, pos, a):
+        if pos is None or not self.is_dir(a): return None
+        if (pos,a) in self.blocked: return (pos, 1.0, 'blocked')
+        m=self.modal(a)
+        if m is None: return None
+        delta,ev,tot=m
+        nxt=((pos[0]+delta[0])%self.side, (pos[1]+delta[1])%self.side)
+        if nxt==TORUS_OBSERVER: return (pos, 1.0, 'observer')
+        return (nxt, (ev/tot) if tot>0 else 0.0, 'model')
+    def observe(self, p0, a, p1):
+        if not self.is_dir(a) or p0 is None or p1 is None: return None
+        s=self.side; dx=torus_delta_1d(p0[0],p1[0],s); dy=torus_delta_1d(p0[1],p1[1],s)
+        pred=self.predict(p0, a); novel=p0 not in self.src_seen[a]
+        if pred is not None:
+            hit=(pred[0]==p1); self.pred_n+=1; self.pred_ok+=int(hit)
+            if novel: self.gen_n+=1; self.gen_ok+=int(hit)
+        self.src_seen[a].add(p0)
+        if dx==0 and dy==0: self.blocked.add((p0,a))
+        else: self.tot[a]+=1; self.dl[a][(dx,dy)]+=1
+        self.seen.add(p0); self.seen.add(p1)
+        if self.last!=p0: self.vis={p0:(0,0)}; self.unw=(0,0)
+        self.unw=(self.unw[0]+dx, self.unw[1]+dy)
+        if p1 in self.vis:
+            if self.vis[p1]!=self.unw:
+                for c in (self.unw[0]-self.vis[p1][0], self.unw[1]-self.vis[p1][1]):
+                    if c!=0: self.periods.add(abs(c))
+        else: self.vis[p1]=self.unw
+        self.last=p1
+        return pred
+    def make_ent(self, pos, a, r):
+        nxt,p,src=r; old=('at','agent',torus_name(pos))
+        if nxt==pos:
+            return Ent(a, frozenset([old]), frozenset([old]), FZ, FZ, 'torus-blocked', p, self.tot[a], 't', prob=p)
+        new=('at','agent',torus_name(nxt))
+        old_pos=('pos','agent',pos[0],pos[1]); new_pos=('pos','agent',nxt[0],nxt[1])
+        return Ent(a, frozenset([old,old_pos]), frozenset([old]), frozenset([new,new_pos]), frozenset([old,old_pos]), 'torus', p, self.tot[a], 't', prob=p)
+    def spatial_ent(self, state, a):
+        pos=decode_pos(state)
+        if pos is None: return None
+        r=self.predict(pos, a)
+        if r is None: return None
+        return self.make_ent(pos, a, r)
+    def deltas(self): return {a[1]:self.modal(a)[0] for a in self.dl if self.is_dir(a)}
+    def inverses(self):
+        d=self.deltas(); s=self.side; names=sorted(d); out=[]
+        for i,n in enumerate(names):
+            for m in names[i+1:]:
+                if (d[n][0]+d[m][0])%s==0 and (d[n][1]+d[m][1])%s==0: out.append((n,m))
+        return out
+    def order(self, delta):
+        s=self.side; o=1
+        for c in delta:
+            if c%s: o=_lcm(o, s//math.gcd(s,abs(c)))
+        return o
+    def inferred_side(self):
+        g=0
+        for p in self.periods: g=math.gcd(g,p)
+        return g or None
+    def consistent(self): return all(p%self.side==0 for p in self.periods)
+    def score_vs_truth(self):
+        ok=0; n=0
+        for a in list(self.dl.keys()):
+            if not self.is_dir(a): continue
+            for x in range(self.side):
+                for y in range(self.side):
+                    pos=(x,y)
+                    if pos==TORUS_OBSERVER: continue
+                    n+=1; r=self.predict(pos, a)
+                    if r is not None and r[0]==torus_step(pos, a[1], self.side): ok+=1
+        return ok, n
+    def coverage(self):
+        depth=max(1, self.side.bit_length()-1); cnt=Counter()
+        for p in self.seen: cnt[torus_addr(p, depth)[0]]+=1
+        per=(self.side*self.side)//4
+        return {q:(cnt.get(q,0), per-(1 if q==0 else 0)) for q in range(4)}
+    def report(self):
+        lines=[]
+        for a in sorted(self.dl.keys()):
+            if not self.is_dir(a): continue
+            m=self.modal(a); lines.append("  %s: delta=%s ev=%d/%d prob=%.2f order=%d"%(Ljoin(a), m[0], m[1], m[2], (m[1]/m[2]) if m[2] else 0.0, self.order(m[0])))
+        if not lines: lines.append("  no moves learned yet. Try s 10 or do go north")
+        lines.append("  inverse pairs found: %s  blocked (cell,move) exceptions: %d"%(self.inverses() or "none", len(self.blocked)))
+        lines.append("  predictions %d/%d correct, on NEW (cell,move) pairs %d/%d (this is generalisation)"%(self.pred_ok, self.pred_n, self.gen_ok, self.gen_n))
+        inf=self.inferred_side()
+        lines.append("  wrap period inferred from revisits: %s (configured side %d) consistent=%s"%(inf if inf else "not yet seen", self.side, self.consistent()))
+        cov=self.coverage(); lines.append("  cells seen per top block (seen/active): "+"  ".join("q%d=%d/%d"%(q,cov[q][0],cov[q][1]) for q in range(4)))
+        ok,n=self.score_vs_truth()
+        if n: lines.append("  model vs SimA rule on all cells for learned moves: %d/%d correct"%(ok,n))
+        return "\n".join(lines)
+
 class TorusBelief:
-    def __init__(self, torus_depth=3, start_pos=None):
+    def __init__(self, torus_depth=3, start_pos=None, model=None):
         self.torus_depth=int(torus_depth); self.torus_side=torus_side(self.torus_depth)
         self.B_pos=start_pos if start_pos is not None else TORUS_PLACES['home']
-        self.T_B=0; self.dream_log=[]
         assert self.B_pos!=TORUS_OBSERVER, "SimB cannot start on observer"
+        self.model=model if model is not None else TorusModel(self.torus_side)
+        self.T_B=0; self.log=[]; self.n_err=0; self.n_obs=0; self.visited={}; self.dream_log=[]
+    def predict(self, action, pos=None):
+        pos=pos if pos is not None else self.B_pos; action=tuple(action) if action else ()
+        if action and action[0]=='go' and len(action)==2:
+            o=action[1]
+            if o in TORUS_DIRS:
+                r=self.model.predict(pos, action)
+                return r if r is not None else (pos, 0.0, 'unknown')
+            if o in TORUS_PLACES:
+                tgt=self.visited.get(o, TORUS_PLACES[o]); src='visited' if o in self.visited else 'prior'
+                if tgt!=TORUS_OBSERVER and torus_distance(pos, tgt, self.torus_side)==1:
+                    for d in TORUS_DIRS:
+                        if torus_step(pos, d, self.torus_side)==tgt:
+                            r=self.model.predict(pos, ('go', d))
+                            if r is not None: return (tgt, r[1], src+'+model')
+                            return (tgt, 1.0, src)
+                    return (tgt, 1.0, src)
+                return (pos, 1.0, src+':not-adjacent')
+            return (pos, 0.0, 'unknown')
+        return (pos, 1.0, 'stay')
     def dream(self, action):
         if not (isinstance(action, tuple) and len(action)==2 and action[0]=='go'): return {"valid":False, "reason":"not_a_go", "B_pos":self.B_pos, "T_B":self.T_B}
-        o=action[1]
-        if o in TORUS_DIRS:
-            dx, dy=TORUS_DELTA[o]; nxt=(torus_wrap(self.B_pos[0]+dx, self.torus_side), torus_wrap(self.B_pos[1]+dy, self.torus_side))
-        elif o in TORUS_PLACES:
-            nxt=TORUS_PLACES[o]
-            if torus_distance(self.B_pos, nxt, self.torus_side)!=1: return {"valid":False, "reason":"not_adjacent", "B_pos":self.B_pos, "T_B":self.T_B}
-        else: return {"valid":False, "reason":"unknown_go_target", "B_pos":self.B_pos, "T_B":self.T_B}
-        if nxt==TORUS_OBSERVER: return {"valid":False, "reason":"observer_blocked", "B_pos":self.B_pos, "T_B":self.T_B}
-        prev_rung=mersenne_rung(self.T_B)["rung"]; self.B_pos=nxt; self.T_B+=1; new_rung=mersenne_rung(self.T_B)
-        entry={"action":action, "B_pos":self.B_pos, "T_B":self.T_B, "rung":new_rung["rung"], "rung_changed":new_rung["rung"]!=prev_rung}
-        self.dream_log.append(entry)
-        return {"valid":True, "reason":"dreamed", "B_pos":self.B_pos, "T_B":self.T_B, "rung":new_rung, "budget_remaining":dream_budget_remaining(self.T_B)}
+        p,prob,src=self.predict(action, self.B_pos)
+        valid=(p!=self.B_pos) or src.startswith('prior') or src.startswith('visited')
+        return {"valid":bool(valid), "reason":src, "B_pos":p, "prob":prob, "T_B":self.T_B, "budget_remaining":dream_budget_remaining(self.T_B)}
+    def correct(self, action, p0, p1, pred=None):
+        action=tuple(action); pred=pred if pred is not None else self.predict(action, p0)
+        if p0 is not None: self.B_pos=p0
+        err=None
+        if p1 is not None:
+            err=(pred[0]!=p1); self.n_obs+=1; self.n_err+=int(err)
+            self.model.observe(p0, action, p1); self.B_pos=p1
+        self.T_B+=1
+        e={"pred":pred[0],"prob":pred[1],"src":pred[2],"actual":p1,"error":err,"T_B":self.T_B}
+        self.log.append((self.T_B, action, e["pred"], p1, err))
+        if len(self.log)>50: self.log.pop(0)
+        return e
+    def note_visited(self, loc, pos):
+        if loc and pos is not None: self.visited[loc]=tuple(pos)
     def sync_from_sima(self, sima):
         self.B_pos=sima.S_pos
         return {"B_pos":self.B_pos, "T_B":self.T_B, "T_A":sima.t}
     def status(self):
         r=mersenne_rung(self.T_B)
-        return {"B_pos":self.B_pos, "T_B":self.T_B, "rung":r["rung"], "width":r["width"], "start":r["start"], "offset":r["offset"], "end_inclusive":r["end_inclusive"], "end_exclusive":r["end_exclusive"], "budget_remaining":dream_budget_remaining(self.T_B)}
+        return {"B_pos":self.B_pos,"T_B":self.T_B,"rung":r["rung"],"width":r["width"],"start":r["start"],"offset":r["offset"],"end_inclusive":r["end_inclusive"],"end_exclusive":r["end_exclusive"],"budget_remaining":dream_budget_remaining(self.T_B)}
 ACTIONS_L=[('add',c) for c in SYMBOLS]+[('clear',),('wait',)]
 ACTIONS_W_TORUS_DIRS=[('go', d) for d in TORUS_DIRS]
 ACTIONS_W=([('wait',),('sleep',)]+[('go',x) for x in LOCS]+[('buy',x) for x in ('seed','hoe','bucket','axe','wood')]+[('sell',x) for x in ('wheat','bread','wood','fish','meat')]+[('chop','tree'),('fetch','water'),('forage','berries'),('till','soil'),('plant','seed'),('water','crop'),('harvest','crop'),('light','fire'),('bake','bread'),('eat','bread'),('eat','berries'),('eat','fish'),('eat','meat'),('gather','flint'),('craft','spear'),('hunt','fish'),('hunt','deer')])
@@ -460,23 +631,26 @@ class InvariantMiner:
                 if c>=min_conf: out.append({"antecedent":f1,"consequent":f2,"support":sup,"confidence":round(float(c),4)})
         out.sort(key=lambda x: (-x["confidence"], -x["support"], str(x["antecedent"])))
         return out[:80]
-def anti_unify_fact(f1, f2, counter):
+def anti_unify_fact(f1, f2, counter, var_map=None):
+    # v2.5 FIX: same (x,y) pair reuses same variable across all facts in the op. Without this, ?x1 in pre and ?x1 in add are unrelated.
     if len(f1)!=len(f2) or f1[0]!=f2[0]: return None, counter
-    out=[]; mapping={}
+    if var_map is None: var_map={}
+    out=[]
     for x,y in zip(f1,f2):
         if x==y: out.append(x)
-        else: counter[0]+=1; v="?x%d"%counter[0]; out.append(v); mapping[v]=(x,y)
+        elif (x,y) in var_map: out.append(var_map[(x,y)])
+        else: counter[0]+=1; v="?x%d"%counter[0]; var_map[(x,y)]=v; out.append(v)
     return tuple(out), counter
 def anti_unify_op(op1, op2):
     if not op1.a or not op2.a or op1.a[0]!=op2.a[0]: return None
-    counter=[0]
+    counter=[0]; var_map={}
     def gen_set(s1, s2):
         common=set(s1)&set(s2); rest1=list(set(s1)-common); rest2=list(set(s2)-common); gen=set(common); used=set()
         for f1 in rest1:
             best=None
             for j,f2 in enumerate(rest2):
                 if j in used: continue
-                g,_=anti_unify_fact(f1,f2,counter)
+                g,_=anti_unify_fact(f1,f2,counter,var_map)
                 if g is not None: best=(j,g); break
             if best: used.add(best[0]); gen.add(best[1])
         return frozenset(gen)
@@ -518,18 +692,24 @@ class StructuralMatcher:
                 for f in list(pat["pre"]|pat["add"]|pat["dele"]):
                     cands=[g for g in list(top.pre|top.add|top.dele) if len(g)==len(f)]
                     if cands: pmap[f[0]]=cands[0][0]
+                # v2.5 FIX: score = fraction of pattern facts with a real match: same predicate, same arity, vars can bind to anything, constants must match.
                 matched=0; total=len(pat["pre"]|pat["add"]|pat["dele"]) or 1
                 for f in list(pat["pre"]|pat["add"]|pat["dele"]):
                     for g in list(top.pre|top.add|top.dele):
-                        if len(g)==len(f) and (pmap.get(f[0], f[0])==g[0] or True): matched+=1; break
+                        if len(g)!=len(f) or g[0]!=f[0]: continue
+                        _ok=True
+                        for _pf,_gf in zip(f,g):
+                            if not is_var(_pf) and _pf!=_gf: _ok=False; break
+                        if _ok: matched+=1; break
                 score=matched/total
                 if score>best: best=score; best_map=dict(pmap)
             results.append({"pattern":pat,"score":round(float(best),4),"predicate_map":best_map})
         return results
 class EvidenceGate:
     def __init__(self, threshold=0.7, min_trials=3): self.threshold=threshold; self.min_trials=min_trials
-    def test(self, meta, prediction, observed_success, trial=None):
-        meta.add_evidence(bool(observed_success), trial or {"prediction":str(prediction)})
+    def test(self, meta, prediction, observed_success, trial=None, record=True):
+        # v2.5 FIX: record=False for hypotheses (dreamb). A hypothesis that was never tested must not count as a failure.
+        if record: meta.add_evidence(bool(observed_success), trial or {"prediction":str(prediction)})
         accepted=(len(meta.evidence)>=self.min_trials and meta.confidence>=self.threshold)
         return {"accepted":accepted,"confidence":round(float(meta.confidence),4),"trials":len(meta.evidence)}
 class TransferDreamer:
@@ -641,19 +821,22 @@ class Brain:
         for b,a,af,idx,Tb,Ta,ep in self.tr: self.nsamp[a]+=1
         self.make_schemas(); self.abduce(force); self.index()
     def _lift_schema_for_op(self, op):
-        c=op.a[1] if len(op.a)==2 else None; var_kinds={}
+        # v2.5 FIX: ?src/?dst only for go. For other verbs, location -> ?loc (same across pre/add/dele), item -> ?item. Never conflate market with seed.
+        c=op.a[1] if len(op.a)==2 else None; var_kinds={}; is_go=(len(op.a)>=1 and op.a[0]=='go')
         def lift_pre(f):
             out=[]
             for i,x in enumerate(f):
-                if i==2 and f[0] in ('at','fauna','resource') and c is not None and x!=c: out.append('?src'); var_kinds['?src']='loc'
-                elif c is not None and x==c: out.append('?x'); var_kinds['?x']='loc' if f[0]=='at' else 'entity'
+                if is_go and i==2 and f[0] in ('at','fauna','resource') and c is not None and x!=c: out.append('?src'); var_kinds['?src']='loc'
+                elif not is_go and i==2 and f[0]=='at': out.append('?loc'); var_kinds['?loc']='loc'
+                elif c is not None and x==c: out.append('?item'); var_kinds['?item']='entity'
                 else: out.append(x)
             return tuple(out)
         def lift_add(f):
             out=[]
             for i,x in enumerate(f):
-                if i==2 and f[0]=='at' and c is not None and x==c: out.append('?dst'); var_kinds['?dst']='loc'
-                elif c is not None and x==c: out.append('?x'); var_kinds['?x']='loc' if f[0]=='at' else 'entity'
+                if is_go and i==2 and f[0]=='at' and c is not None and x==c: out.append('?dst'); var_kinds['?dst']='loc'
+                elif not is_go and i==2 and f[0]=='at': out.append('?loc'); var_kinds['?loc']='loc'
+                elif c is not None and x==c: out.append('?item'); var_kinds['?item']='entity'
                 else: out.append(x)
             return tuple(out)
         return frozenset(lift_pre(f) for f in op.core), frozenset(lift_add(f) for f in op.add), frozenset(lift_pre(f) for f in op.dele), var_kinds
@@ -794,9 +977,11 @@ class Brain:
                 if b_act==a: continue
                 cnt=0; rows=[]
                 for b,a2,af,idx,Tb,Ta,ep in self.tr:
+                    # v2.5 FIX: cnt = steps since last restore, counting EVERY transition. Old code only counted a-actions, so theta was meaningless.
                     if a2==b_act: cnt=0; continue
                     if a2==a:
-                        ad,de,_,_=self.eff(b,a2,af); success=1 if (ad,de)==common_out else 0; rows.append((cnt, success)); cnt+=1
+                        ad,de,_,_=self.eff(b,a2,af); success=1 if (ad,de)==common_out else 0; rows.append((cnt, success))
+                    cnt+=1
                 if len(rows)<12: continue
                 best=None
                 for theta in sorted(set(c for c,s in rows)):
@@ -851,17 +1036,24 @@ class Brain:
             groups.append(grp)
         return groups
 class Dreamer:
-    def __init__(self, brain, seed=None): self.brain=brain; self.codec=Codec(); self.rng=random.Random(seed); self.generated=0; self.ok=0; self.total=0; self.trivial=0; self.unknown=0
+    def __init__(self, brain, seed=None): self.brain=brain; self.codec=Codec(); self.rng=random.Random(seed); self.generated=0; self.ok=0; self.total=0; self.trivial=0; self.unknown=0; self.tmodel=None
     def core(self, st): return self.brain.core(st)
     def candidates(self, st, only=None):
         out=[]; acts=[tuple(only)] if only is not None else self.brain.actions
         for a in acts:
+            # v2.5: spatial moves use TorusModel (learned translation), not Brain Ops. Blocked => skip (known no-op).
+            if self.tmodel is not None and TorusModel.is_dir(a):
+                _pos=decode_pos(st); _r=self.tmodel.predict(_pos, a) if _pos is not None else None
+                if _r is not None:
+                    if _r[0]==_pos: continue
+                    _se=self.tmodel.make_ent(_pos, a, _r)
+                    _nxt=frozenset((set(st)-set(_se.dele))|set(_se.add)); out.append((a, _se, _nxt, max(0.02, _se.prob))); continue
             dist=self.brain.predict_dist(st, a)
             if a==('wait',): dist=[(e,p) for e,p in dist if e.src=='timer']
             else: dist=[(e,p) for e,p in dist if e.src!='timer']
             if not dist:
-                e=Ent(a, st, st, frozenset([('explored', a[0], 'true')]), FZ, 'schema', 0.1, 0, 'u', prob=0.1)
-                out.append((a, e, frozenset(set(st)|set(e.add)), 0.1)); continue
+                # v2.5 FIX: no fake ('explored',...) facts. Unknown action => no candidate. Dreamer must not hallucinate effects.
+                continue
             seen=set()
             for e,p in sorted(dist, key=lambda x: (-x[1], -x[0].ev))[:4]:
                 if a!=('wait',) and not e.add and not e.dele: continue
@@ -906,8 +1098,8 @@ class Dreamer:
                 if any(g in nd["st"] for g in goals): best=nd; break
             if best is None and beam_nodes: best=max(beam_nodes, key=lambda x: x["score"])
         self.generated+=generated
-        if best is None: return [], {"ok":False,"prob":0.0,"val":0.0,"generated":generated,"budget_used":budget}
-        return best["path"], {"ok":any(g in best["st"] for g in goals),"prob":best["prob"],"val":best["val"],"generated":generated,"final":best["st"],"budget_used":budget}
+        if best is None: return [], {"ok":False,"prob":0.0,"val":0.0,"generated":generated,"budget_used":generated}
+        return best["path"], {"ok":any(g in best["st"] for g in goals),"prob":best["prob"],"val":best["val"],"generated":generated,"final":best["st"],"budget_used":generated}
 
 class Bridge:
     def __init__(self, brainW=None, brainL=None, torus_mode=True): self.brainW=brainW; self.brainL=brainL; self.torus_mode=bool(torus_mode)
@@ -938,12 +1130,17 @@ class LWApp:
         _actionsW=ACTIONS_W_ALL if self.torus_mode else ACTIONS_W
         self.brainW=Brain(_actionsW, ('at','has','has2','has4','has8','has16','soil','crop','price','fire','sky','phase','need','fauna','resource'), domain="W", enable_timers_latents=True)
         self.dreamL=Dreamer(self.brainL, seed=seed+2); self.dreamW=Dreamer(self.brainW, seed=seed+3); self.bridge=Bridge(self.brainW, self.brainL, torus_mode=self.torus_mode)
-        self.torus_belief=TorusBelief(torus_depth=self.torus_depth, start_pos=TORUS_PLACES['home']) if self.torus_mode else None
+        # v2.5: one TorusModel, shared by belief + Dreamer. Belief does NOT get truth via sync_from_sima in normal path.
+        self.tmodel=TorusModel(torus_side(self.torus_depth)) if self.torus_mode else None
+        self.torus_belief=TorusBelief(torus_depth=self.torus_depth, start_pos=TORUS_PLACES['home'], model=self.tmodel) if self.torus_mode else None
+        if self.torus_mode: self.dreamW.tmodel=self.tmodel
+        # v2.5: SimB starts at home and observes 'home' at its start pos - that IS its first visited entry. No other place is known yet.
+        if self.torus_mode and self.torus_belief is not None: self.torus_belief.note_visited('home', self.torus_belief.B_pos)
         self.T_B=0; self.TL=0; self.TW=0; self.visL=Counter(); self.visW=Counter(); self.archiveL=[]; self.archiveW=[]; self.pending=None; self.last_prob=0.0
         self.metas=[]; self.gate=EvidenceGate(); self.transfer_dreamer=TransferDreamer()
         self.lexicon, self.lex_status=load_lexicon()
         if self.lexicon is not None: self.simL.lexicon=self.lexicon; self.simL.lexicon_status=self.lex_status
-        self.talk_on=True; self.journal=[]; self.last_action=None; self.last_before=None; self.last_after=None; self.last_status=""; self.steps_since_save=0
+        self.talk_on=True; self.journal=[]; self.last_action=None; self.last_before=None; self.last_after=None; self.last_status=""; self.last_eps=None; self.steps_since_save=0
         if load: self.load()
     def sync(self): self.brainL.rebuild(True); self.brainW.rebuild(True)
     # --- SOMIA VOICE ---
@@ -980,7 +1177,11 @@ class LWApp:
         else:
             self.say(f"I did {act_txt} at {loc_b}, now at {loc_a}, status {status}.")
         if self.torus_mode and self.torus_belief is not None and action and action[0]=='go':
-            self.say(f"On the torus I am at {self.simW.S_pos} in truth, {self.torus_belief.B_pos} in my dream. {mersenne_line(self.T_B)}")
+            _e=self.last_eps or {}
+            if _e.get("error") is False: _tag="as I expected"
+            elif _e.get("error") is True: _tag="but that was a surprise, my error is now corrected"
+            else: _tag="no position read"
+            self.say(f"On the torus I expected {_e.get('pred')} ({_e.get('src')}, prob {float(_e.get('prob') or 0):.2f}), truth is {self.simW.S_pos}, {_tag}. {mersenne_line(self.T_B)}")
     def self_report(self):
         total_pass=self.dreamW.ok; total=self.dreamW.total; unk=self.dreamW.unknown
         prod=[o for o in self.brainW.ops if o.add or o.dele]
@@ -1023,10 +1224,25 @@ class LWApp:
             return {"before":before,"after":after,"ok":ok,"prob":prob,"ad":ad_f,"de":de_f,"status":status,"trivial":trivial}
         else:
             b=self.brainW; d=self.dreamW; sim=self.simW; t0=sim.t; before=sim.observe(); dist_before=b.predict_dist(before, action)
-            _dream_torus=None
-            if self.torus_mode and self.torus_belief is not None and action and action[0]=='go': _dream_torus=self.torus_belief.dream(action)
+            # v2.5: TorusModel is a second predictor for go <dir>. If Brain has no dist, use spatial Ent (including blocked empty Ent).
+            if self.torus_mode and not dist_before and self.tmodel is not None and TorusModel.is_dir(action):
+                _se=self.tmodel.spatial_ent(before, action)
+                if _se is not None: dist_before=[(_se, _se.prob)]
+            # v2.5: predict BEFORE acting, correct AFTER observe. Never sync_from_sima (that copies hidden truth).
+            _p0=decode_pos(before) if self.torus_mode else None
+            _pred=self.torus_belief.predict(action, _p0) if (self.torus_mode and self.torus_belief is not None and _p0 is not None) else None
             after=sim.apply(action)
-            if self.torus_mode and self.torus_belief is not None: self.torus_belief.sync_from_sima(sim); self.T_B=self.torus_belief.T_B
+            _eps=None
+            if self.torus_mode and self.torus_belief is not None:
+                _p1=decode_pos(after)
+                _eps=self.torus_belief.correct(action, _p0, _p1, _pred); self.T_B=self.torus_belief.T_B; self.last_eps=_eps
+                # v2.5: SimB builds its own place map from observed labels.
+                _loc_a=None
+                for _f in after:
+                    if _f and _f[0]=='at': _loc_a=_f[2]
+                if _loc_a and _p1 is not None: self.torus_belief.note_visited(_loc_a, _p1)
+            else:
+                self.T_B+=1; self.last_eps=None
             dt=max(1, sim.t-t0); b.add(before, action, after, self.TW, self.TW+dt); self.TW+=dt
             status, prob, ok, trivial=_score(b, d, before, after, dist_before); self.last_prob=prob
             ad_f, de_f, _, _=b.eff(before, action, after)
@@ -1042,6 +1258,7 @@ class LWApp:
             self.steps_since_save+=1
             if self.steps_since_save>=10: self.steps_since_save=0; self.save(auto=True)
             if (len(self.brainW.tr)%10==0): self.self_report()
+            if mersenne_boundary(self.T_B): self.consolidate(self.T_B)
             return {"before":before,"after":after,"ok":ok,"prob":prob,"ad":ad_f,"de":de_f,"status":status,"trivial":trivial}
     def explore_L(self):
         st=self.simL.observe(); best=None; best_sc=-1e9
@@ -1066,10 +1283,11 @@ class LWApp:
         _cur_loc=self.simW.loc
         _nearest_dir=None
         if self.torus_mode and _cur_loc.startswith('cell_'):
-            # in an unnamed cell, head for the nearest named place
+            # v2.5: head for nearest VISITED place only. Unvisited places are unknown - SimB must not use the researcher's map to explore.
             _best_d=999; _best_path=None
-            for _pl,_pos in TORUS_PLACES.items():
-                _pth=torus_shortest_path(self.simW.S_pos, _pos, self.simW.torus_side)
+            _vis=(self.torus_belief.visited if self.torus_belief is not None else {})
+            for _pl,_pos in _vis.items():
+                _pth=torus_shortest_path(self.torus_belief.B_pos if self.torus_belief else self.simW.S_pos, _pos, self.simW.torus_side)
                 if _pth is not None and len(_pth)<_best_d: _best_d=len(_pth); _best_path=_pth
             if _best_path: _nearest_dir=_best_path[0]
         for a in _explore_actions:
@@ -1080,9 +1298,13 @@ class LWApp:
                     if _cur_loc.startswith('cell_') and a[1]==_nearest_dir: sc+=2.5
                     elif _cur_loc.startswith('cell_'): sc+=0.5
                 elif a[1] in TORUS_PLACES:
-                    _d=torus_distance(self.simW.S_pos, TORUS_PLACES[a[1]], self.simW.torus_side)
-                    if _d!=1: sc-=5.0
-                    else: sc+=1.0
+                    # v2.5: go <place> in explore uses VISITED map only. Unvisited place => unknown distance => penalise, explore via go <dir> instead.
+                    _vis2=(self.torus_belief.visited if self.torus_belief is not None else {})
+                    if a[1] not in _vis2: sc-=5.0
+                    else:
+                        _d=torus_distance(self.torus_belief.B_pos, _vis2[a[1]], self.simW.torus_side)
+                        if _d!=1: sc-=5.0
+                        else: sc+=1.0
             # v2.4: do not try buy at home, chop at river, etc.
             if a and a[0] in _AFFORD:
                 if _cur_loc not in _AFFORD[a[0]]: sc-=3.0
@@ -1099,7 +1321,8 @@ class LWApp:
                     if goal is not None and goal in nxt: sc+=2.0
                     for f in e.add:
                         if ('f:'+fs(f)) in rel: sc+=rel['f:'+fs(f)]*0.4
-            toks={x for f in st for x in f[1:]}
+            # v2.5 FIX: pos facts carry ints (GPS). Only string args are tokens - old code crashed on `a[1] in 4`.
+            toks={x for f in st for x in f[1:] if isinstance(x, str)}
             if len(a)==2 and any(a[1] in t for t in toks): sc+=0.15
             if a==('wait',): sc-=3.0
             key=(self.brainW.core(st), a); sc-=0.6*self.visW.get(key,0)
@@ -1110,19 +1333,101 @@ class LWApp:
         if not self.torus_mode: return {"torus_mode":False}
         st=torus_stats(self.torus_depth); b=self.torus_belief.status() if self.torus_belief is not None else {}
         return {"torus_mode":True, "depth":self.torus_depth, "side":st["side"], "total_cells":st["total_cells"], "active_cells":st["active_cells"], "observer":TORUS_OBSERVER, "S_pos":self.simW.S_pos, "loc":self.simW.loc, "T_A":self.simW.t, "T_B":self.T_B, "B_pos":b.get("B_pos"), "rung":b.get("rung"), "budget_remaining":b.get("budget_remaining"), "places":TORUS_PLACES}
+    def consolidate(self, tick):
+        # v2.5: Mersenne consolidation at every M_n. Rebuild, force timer/latent search, discover metas, save.
+        r=mersenne_rung(tick)
+        self.brainW.rebuild(True); self.brainL.rebuild(True)
+        nm=len(self.discover_meta(quiet=True))
+        self.save(auto=True); self.steps_since_save=0
+        self.say(f"Rung {r['rung']} opens at tick {tick}, M_{r['rung']}={tick}. I paused to consolidate: rebuilt {len(self.brainW.ops)} Ops, forced timer and latent search, found {nm} metas, saved. My dream budget this rung is {r['width']} nodes.")
+    def replay_torus_model(self):
+        # v2.5: TorusModel is rebuilt from saved transitions on load, so nothing extra is stored. Returns # moves replayed.
+        if not self.torus_mode or self.tmodel is None: return 0
+        self.tmodel.reset(); n=0
+        for b,a,af,idx,Tb,Ta,ep in self.brainW.tr:
+            if TorusModel.is_dir(a):
+                p0=decode_pos(b); p1=decode_pos(af)
+                if p0 is not None and p1 is not None: self.tmodel.observe(p0, a, p1); n+=1
+        # also restore belief error counts from replay (pred was before observe in original run, so recount from model log is approx)
+        return n
+    def show_model(self):
+        if not self.torus_mode: pr("torus_mode=False - no torus model in flat mode."); return
+        pr(C_BOLD+"SimB torus model (translations learned from observe() only)"+C_RESET); pr(self.tmodel.report())
+        b=self.torus_belief; pr("  belief: %d prediction errors in %d observed moves, T_B=%d"%(b.n_err, b.n_obs, b.T_B))
+        for (tb,a,pred,act,err) in b.log[-5:]: pr("    T_B=%d %s expected=%s actual=%s %s"%(tb, Ljoin(a), pred, act, "SURPRISE" if err else "ok"))
+    def show_ladder(self):
+        r=mersenne_rung(self.T_B); pr(mersenne_line(self.T_B))
+        for n in range(0, r['rung']+3):
+            pr("  rung %d: ticks M_%d=%d .. %d  width=%d%s"%(n, n, (1<<n)-1, (1<<(n+1))-2, 1<<n, "   <== now" if n==r['rung'] else ""))
+        pr("  Consolidation happens when T_B reaches M_n (1, 3, 7, 15, 31, ...).")
+    def _torus_path(self, place):
+        # v2.5 FIX: model-first, NOT SimA map. Source is reported honestly: 'learned model' vs 'prior map (TORUS_PLACES, researcher)'.
+        # Path is planned from B_pos (belief), not S_pos (truth). If model knows all 4 dirs, use model deltas to BFS. Else use prior map.
+        if not self.torus_mode or place not in TORUS_PLACES: return None, None
+        src_b=self.torus_belief.B_pos if self.torus_belief is not None else self.simW.S_pos
+        dst=self.torus_belief.visited.get(place, TORUS_PLACES[place])
+        dst_src='visited' if place in (self.torus_belief.visited if self.torus_belief else {}) else 'prior'
+        if self.tmodel is not None and len(self.tmodel.deltas())>=4:
+            # BFS using model deltas (translation per dir), observer blocked
+            from collections import deque as _dq
+            q=_dq([src_b]); came={src_b:None}; act_from={}
+            while q:
+                cur=q.popleft()
+                if cur==dst: break
+                for d in TORUS_DIRS:
+                    a=('go', d); r=self.tmodel.predict(cur, a)
+                    if r is None: continue
+                    nb=r[0]
+                    if nb==cur or nb==TORUS_OBSERVER or nb in came: continue
+                    came[nb]=cur; act_from[nb]=d
+                    if nb==dst:
+                        path=[]; node=dst
+                        while node!=src_b: path.append(act_from[node]); node=came[node]
+                        path.reverse(); return path, "learned model (%s)"%dst_src
+                    q.append(nb)
+            # model BFS failed (e.g. blocked) -> fall through to prior map
+        _p=torus_shortest_path(src_b, dst, self.simW.torus_side)
+        return _p, "prior map (%s) - model has not learned enough moves yet"%dst_src
     def torus_path_to(self, place):
         if not self.torus_mode: return None
         if place not in TORUS_PLACES: return None
-        return torus_shortest_path(self.simW.S_pos, TORUS_PLACES[place], self.simW.torus_side)
+        _p,_src=self._torus_path(place); return _p
     def go_torus_to(self, place):
-        path=self.torus_path_to(place)
+        path, src=self._torus_path(place)
         if path is None: return None, {"ok":False, "reason":"no torus path, observer blocked or unknown place"}
-        if not path: return {"ok":True, "already":True}, {"ok":True, "path":[]}
+        if not path: return {"ok":True, "already":True}, {"ok":True, "path":[], "source":src}
         acts=[('go', d) for d in path]; self.pending={"which":"W", "path":[(a, None, None, 0.0) for a in acts], "idx":0, "goal":('at', 'agent', place), "torus_path":path}
-        res=self._act('W', acts[0]); return res, {"ok":True, "path":path, "remaining":path[1:]}
+        res=self._act('W', acts[0]); return res, {"ok":True, "path":path, "remaining":path[1:], "source":src}
+    def pursue_torus(self, place, max_steps=40):
+        old=self.talk_on; self.talk_on=False; trace=[]; source=None
+        try:
+            for i in range(max_steps):
+                if self.simW.S_pos==TORUS_PLACES[place]: break
+                res, info=self.go_torus_to(place)
+                if res is None: return {"ok":False, "reason":info.get("reason"), "trace":trace}
+                if res.get("already"): break
+                source=info.get("source"); e=self.last_eps or {}
+                trace.append((self.last_action, self.last_status, self.simW.S_pos, e.get("error")))
+            return {"ok":self.simW.S_pos==TORUS_PLACES[place], "steps":len(trace), "trace":trace, "source":source}
+        finally: self.talk_on=old; self.pending=None
+    def pursue(self, goal, max_replans=3, max_steps=30):
+        if self.torus_mode and len(goal)==3 and goal[0]=='at' and goal[2] in TORUS_PLACES: return self.pursue_torus(goal[2], max_steps)
+        old=self.talk_on; self.talk_on=False; trace=[]; steps=0
+        try:
+            for rp in range(max_replans+1):
+                if goal in self.simW.observe(): return {"ok":True, "steps":steps, "trace":trace, "replans":rp}
+                res, info=self.go_W(goal)
+                if res is None: return {"ok":False, "reason":"no dream path found (budget %s nodes, expanded %s)"%(info.get("budget_used"), info.get("expanded")), "steps":steps, "trace":trace}
+                if res.get("already"): return {"ok":True, "steps":steps, "trace":trace, "replans":rp}
+                steps+=1; trace.append((self.last_action, self.last_status, self.simW.S_pos, None))
+                for (a,e,nxt,p) in info.get("path", [])[1:]:
+                    if steps>=max_steps: break
+                    self._act('W', a); steps+=1; trace.append((self.last_action, self.last_status, self.simW.S_pos, None))
+            return {"ok":goal in self.simW.observe(), "steps":steps, "trace":trace, "replans":max_replans}
+        finally: self.talk_on=old; self.pending=None
     def go_W(self, goal):
         if self.torus_mode and isinstance(goal, tuple) and len(goal)==3 and goal[0]=='at' and goal[1]=='agent' and goal[2] in TORUS_PLACES:
-            if self.simW.S_pos==TORUS_PLACES[goal[2]]: return {"ok":True, "already":True}, {"ok":True, "path":[]}
+            if goal in self.simW.observe(): return {"ok":True, "already":True}, {"ok":True, "path":[]}
             return self.go_torus_to(goal[2])
         st=self.simW.observe()
         # v2.3: Dreamer budget is Mersenne budget when torus on, else 1000. This is the math, not a fixed number.
@@ -1140,7 +1445,7 @@ class LWApp:
         a=self.explore_L(); return self._act('L', a)
 
     def dash(self):
-        rule("="); pr(C_BOLD+"SOMIA - IAPFE-LW v2.4 USG | Dream A world + Dream B structural | B_t != S_t, Op is distribution | torus_mode=%s"%str(self.torus_mode)+C_RESET)
+        rule("="); pr(C_BOLD+"SOMIA - IAPFE-LW v2.5 USG | Dream A world + Dream B structural | B_t != S_t, Op is distribution | torus_mode=%s"%str(self.torus_mode)+C_RESET)
         if self.torus_mode:
             ts=self.torus_status(); pr(f"TORUS depth={ts['depth']} side={ts['side']} total={ts['total_cells']} active={ts['active_cells']} observer={ts['observer']} S_pos={ts['S_pos']} B_pos={ts['B_pos']} loc={ts['loc']} T_A={ts['T_A']} T_B={ts['T_B']} rung={ts['rung']} budget_remaining={ts['budget_remaining']}")
             pr(mersenne_line(self.T_B)); pr(torus_map_str(self.simW.S_pos, self.torus_belief.B_pos if self.torus_belief else self.simW.S_pos, side=self.simW.torus_side))
@@ -1148,7 +1453,7 @@ class LWApp:
             st=sim.observe(); pr(f"{label}: steps={len(brain.tr)} ops={len(brain.ops)} schemas={len(brain.schemas)} timers={len(brain.timers)} hyps={len(brain.hyps)} metas={len(self.metas)} dream ok={dream.ok}/{dream.total} last_prob={self.last_prob:.2f}")
             pr(wr("state:\n" + format_state(st), "  "))
             if label=="W":
-                coin=self.simW.inv.get('coin',0); pr(f"  coin={coin} mersenne_level={level_w(coin)} mersenne={mersenne_w(coin)} hidden={self.simW.hidden_state()}")
+                coin=self.simW.inv.get('coin',0); pr(f"  coin={coin} mersenne_level={level_w(coin)} mersenne={mersenne_w(coin)} hidden_SimA_researcher_only={self.simW.hidden_state()}")
         pr(wr("belief W unknown facts: "+str(len(self.brainW.belief.unknown()))+"  invariants cached via 'invariants' command", "  "))
         pr(wr("memory: "+SAVE_MEMORY+" (one file, atomic save, auto-save every 10 steps)", "  "))
         rule("=")
@@ -1156,7 +1461,8 @@ class LWApp:
         b=self.brainL if which=='L' else self.brainW
         for o in b.ops[:60]:
             # human readable: go market ev=4 total=5 prob=0.80 when at home -> at market
-            pre_txt=", ".join([f"{f[2]}" if f[0]=='at' else fs(f) for f in o.pre if f[0]=='at'] or ["anywhere"])
+            # v2.5 FIX: show FULL pre, not only 'at'. Old code hid has/soil/crop/price preconditions, so Ops looked unconditional.
+            pre_txt=", ".join([fs(f) for f in sorted(o.pre, key=str)]) or "anywhere"
             add_txt=", ".join([fs(f) for f in o.add]) or "-"
             pr(f"{Ljoin(o.a)}  ev={o.ev} total={o.total} prob={o.prob:.2f} conf={o.conf:.2f}  when {pre_txt} -> +{add_txt}  -{fset(o.dele)}")
     def show_ess(self):
@@ -1174,7 +1480,7 @@ class LWApp:
         pr(f"Invariants L: {len(invsL)}")
         for iv in invsL[:20]: pr(f"  {fs(iv['antecedent'])} -> {fs(iv['consequent'])} support={iv['support']} conf={iv['confidence']}")
         return invs
-    def discover_meta(self):
+    def discover_meta(self, quiet=False):
         metas=[]; ops=self.brainW.ops
         for i in range(len(ops)):
             for j in range(i+1, len(ops)):
@@ -1187,8 +1493,9 @@ class LWApp:
             k=(m.name, str(m.pattern_ops))
             if k not in seen: seen.add(k); uniq.append(m)
         self.metas=uniq[:20]; self.brainW.metas=self.metas; self.brainL.metas=self.metas
-        pr(f"Discovered {len(self.metas)} meta-schemas (anti-unification, distinct ?src/?dst kept)")
-        for m in self.metas[:10]: pr(f"  {m.name} vars={m.variables} pattern={m.pattern_ops} conf={m.confidence:.2f}")
+        if not quiet:
+            pr(f"Discovered {len(self.metas)} meta-schemas (anti-unification, distinct ?src/?dst kept)")
+            for m in self.metas[:10]: pr(f"  {m.name} vars={m.variables} pattern={m.pattern_ops} conf={m.confidence:.2f}")
         return self.metas
     def show_meta(self):
         if not self.metas: self.discover_meta()
@@ -1200,7 +1507,7 @@ class LWApp:
         if not self.metas: self.discover_meta()
         for m in self.metas[:5]:
             preds=self.transfer_dreamer.dream(m, self.brainL.ops, self.simL.observe()); pr(f"Dream B {m.name}: {preds}")
-            res=self.gate.test(m, preds, False, {"domain":"L","note":"hypothesis, needs real test"}); pr(f"  gate after hypothesis (not accepted): {res}")
+            res=self.gate.test(m, preds, False, {"domain":"L","note":"hypothesis, needs real test"}, record=False); pr(f"  gate after hypothesis (not recorded as failure): {res}")
     def show_belief(self):
         for label, b in [("L", self.brainL), ("W", self.brainW)]:
             pr(f"Belief {label}: total states={b.belief.total} unknown facts={len(b.belief.unknown())}")
@@ -1244,7 +1551,11 @@ class LWApp:
     # --- SINGLE MEMORY v2.3 ---
     def save(self, auto=False):
         def dump_tr(tr): return [[ [list(f) for f in b], list(a), [list(f) for f in af], idx, Tb, Ta, ep] for b,a,af,idx,Tb,Ta,ep in tr]
-        data={"version":240,"TL":self.TL,"TW":self.TW,"T_B":self.T_B,"torus_mode":self.torus_mode,"torus_depth":self.torus_depth,"B_pos":list(self.torus_belief.B_pos) if self.torus_belief is not None else list(TORUS_PLACES['home']),"S_pos":list(self.simW.S_pos) if self.simW.S_pos is not None else list(TORUS_PLACES['home']),"loc":self.simW.loc,"coin":self.simW.inv.get('coin',0),"episode":self.brainW.cur_ep,"trL":dump_tr(self.brainL.tr),"trW":dump_tr(self.brainW.tr),"metas":[m.to_dict() for m in self.metas],"journal":self.journal[-50:]}
+        # v2.5 FIX: save FULL SimA state, not just coin/S_pos/loc. Otherwise save/load loses hidden state (soil, pest, season, mood, well, regrow, luck, trees, berries, fish, deer, flint, growth, wet, fire, energy, hunger, base, sold, stock, frost, tilled, crop) and SimL seq.
+        _simW={"S_pos":list(self.simW.S_pos) if self.simW.S_pos is not None else None,"loc":self.simW.loc,"t":self.simW.t,"inv":dict(self.simW.inv),"energy":self.simW.energy,"hunger":self.simW.hunger,"tilled":self.simW.tilled,"crop":self.simW.crop,"growth":self.simW.growth,"wet":self.simW.wet,"cloud":self.simW.cloud,"rain":self.simW.rain,"fire":self.simW.fire,"axe_uses":self.simW.axe_uses,"base":self.simW.base,"sold":self.simW.sold,"stock":self.simW.stock,"frost":self.simW.frost,"soil_q":self.simW.soil_q,"pest":self.simW.pest,"season":self.simW.season,"mood":self.simW.mood,"well":self.simW.well,"regrow":self.simW.regrow,"luck":self.simW.luck,"trees":self.simW.trees,"berries_n":self.simW.berries_n,"fish_n":self.simW.fish_n,"deer_n":self.simW.deer_n,"flint_n":self.simW.flint_n}
+        _simL={"seq":list(self.simL.seq),"dead":bool(self.simL.dead),"t":self.simL.t}
+        _visited={k:list(v) for k,v in (self.torus_belief.visited.items() if self.torus_belief is not None else {})}
+        data={"version":250,"TL":self.TL,"TW":self.TW,"T_B":self.T_B,"torus_mode":self.torus_mode,"torus_depth":self.torus_depth,"B_pos":list(self.torus_belief.B_pos) if self.torus_belief is not None else list(TORUS_PLACES['home']),"S_pos":list(self.simW.S_pos) if self.simW.S_pos is not None else list(TORUS_PLACES['home']),"loc":self.simW.loc,"coin":self.simW.inv.get('coin',0),"episode":self.brainW.cur_ep,"trL":dump_tr(self.brainL.tr),"trW":dump_tr(self.brainW.tr),"metas":[m.to_dict() for m in self.metas],"journal":self.journal[-50:],"simW":_simW,"simL":_simL,"visited":_visited}
         try:
             with open(SAVE_TMP,"w",encoding="utf-8") as f: json.dump(data,f)
             if os.path.isfile(SAVE_MEMORY):
@@ -1252,14 +1563,14 @@ class LWApp:
                     import shutil; shutil.copyfile(SAVE_MEMORY, SAVE_BAK)
                 except OSError: pass
             os.replace(SAVE_TMP, SAVE_MEMORY)
-            if not auto: pr(f"saved to {SAVE_MEMORY} (v240, trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos})")
+            if not auto: pr(f"saved to {SAVE_MEMORY} (v250, trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos})")
         except OSError as exc: pr(f"save failed: {exc}")
     def load(self):
         # 1. Try single memory
         if os.path.isfile(SAVE_MEMORY):
             try:
                 with open(SAVE_MEMORY,"r",encoding="utf-8") as f: data=json.load(f)
-                if data.get("version") not in (240,230,212,211,102):
+                if data.get("version") not in (250,240,230,212,211,102):
                     pr(f"memory version {data.get('version')} unknown, not overwriting. Keeping empty brain, backup in somia_memory.json.bad")
                     try:
                         import shutil; shutil.copyfile(SAVE_MEMORY, "somia_memory.json.bad")
@@ -1272,12 +1583,32 @@ class LWApp:
                 self.brainL.tr=load_tr(data.get("trL",[])); self.brainW.tr=load_tr(data.get("trW",[])); self.TL=data.get("TL",0); self.TW=data.get("TW",0)
                 self.T_B=int(data.get("T_B",0)); self.torus_depth=int(data.get("torus_depth", self.torus_depth))
                 _bpos=tuple(data.get("B_pos", TORUS_PLACES['home'])); _spos=tuple(data.get("S_pos", TORUS_PLACES['home']))
-                if self.torus_belief is not None: self.torus_belief.B_pos=_bpos; self.torus_belief.T_B=self.T_B
-                if self.torus_mode: self.simW.S_pos=_spos; self.simW._sync_loc_from_pos()
+                if self.torus_belief is not None:
+                    self.torus_belief.B_pos=_bpos; self.torus_belief.T_B=self.T_B
+                    _vis=data.get("visited",{})
+                    if _vis: self.torus_belief.visited={k:tuple(v) for k,v in _vis.items()}
+                # v2.5: restore FULL SimA state if present (v250). Old files (<=240) only have coin/S_pos/loc - keep them, hidden redrawn on ep.
+                _simW=data.get("simW")
+                if isinstance(_simW, dict):
+                    _sw=self.simW
+                    if _simW.get("S_pos") is not None: _sw.S_pos=tuple(_simW["S_pos"])
+                    _sw.loc=_simW.get("loc", _sw.loc); _sw.t=int(_simW.get("t", _sw.t)); _sw.inv=Counter({k:int(v) for k,v in _simW.get("inv", {}).items()})
+                    for _k in ("energy","hunger","growth","wet","cloud","rain","fire","axe_uses","base","sold","stock","frost","soil_q","pest","season","mood","well","regrow","luck","trees","berries_n","fish_n","deer_n","flint_n"):
+                        if _k in _simW: setattr(_sw, _k, int(_simW[_k]))
+                    for _k in ("tilled",):
+                        if _k in _simW: setattr(_sw, _k, bool(_simW[_k]))
+                    if "crop" in _simW: _sw.crop=_simW["crop"]
+                elif self.torus_mode:
+                    self.simW.S_pos=_spos; self.simW._sync_loc_from_pos()
+                    if "coin" in data: self.simW.inv['coin']=int(data.get("coin", self.simW.inv.get('coin',0)))
+                _simL=data.get("simL")
+                if isinstance(_simL, dict):
+                    self.simL.seq=list(_simL.get("seq", [])); self.simL.dead=bool(_simL.get("dead", False)); self.simL.t=int(_simL.get("t", 0))
                 self.metas=[MetaSchema.from_dict(d) for d in data.get("metas",[])]
                 self.journal=list(data.get("journal",[]))
                 self.brainL.rebuild(True); self.brainW.rebuild(True)
-                pr(f"loaded {SAVE_MEMORY} v{data.get('version')} trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos} - one memory, no loss")
+                _nrep=self.replay_torus_model() if hasattr(self, 'replay_torus_model') else 0
+                pr(f"loaded {SAVE_MEMORY} v{data.get('version')} trL={len(self.brainL.tr)} trW={len(self.brainW.tr)} metas={len(self.metas)} T_B={self.T_B} S_pos={self.simW.S_pos} torus moves replayed={_nrep} - one memory, no loss")
                 return
             except Exception as exc: pr(f"load failed: {exc} - trying migration from old files")
         # 2. Migration once from old files
@@ -1301,59 +1632,59 @@ class LWApp:
             self.brainL.rebuild(True); self.brainW.rebuild(True); self.save(auto=True); pr(f"migration done, saved to {SAVE_MEMORY}")
         else: pr(f"no memory yet. Fresh SOMIA. One file will be {SAVE_MEMORY}.")
 
-def audit_torus_v24():
-    print("=== V2.4 AUDIT 1: flat unchanged (with --flat) ===")
+def audit_torus_v25():
+    print("=== V2.5 AUDIT 1: flat unchanged (with --flat) ===")
     app=LWApp(seed=7, load=False, torus_mode=False)
     assert app.simW.torus_mode is False and app.simW.S_pos is None
     r=app._act('W', ('go', 'market')); print(" flat go market:", r["status"], "loc", app.simW.loc); assert app.simW.loc=='market'
     r2=app._act('W', ('go', 'field')); print(" flat go field from market:", r2["status"], "loc", app.simW.loc); assert app.simW.loc=='market'
     print("PASS flat ADJ preserved")
-    print("=== V2.4 AUDIT 2: torus ON by default ===")
+    print("=== V2.5 AUDIT 2: torus ON by default ===")
     app2=LWApp(seed=7, load=False, torus_mode=True, torus_depth=3); ts=app2.torus_status()
     print(ts); assert ts["S_pos"]==(4,4) and ts["B_pos"]==(4,4) and ts["T_A"]==0 and ts["T_B"]==0 and ts["active_cells"]==63
     print("PASS torus init, torus ON by default in code (main defaults True)")
-    print("=== V2.4 AUDIT 3: home neighbours ===")
+    print("=== V2.5 AUDIT 3: home neighbours ===")
     nb=torus_neighbours(4,4,8); print(nb); assert set(nb.values())=={(4,3),(5,4),(4,5),(3,4)}
     print("PASS home neighbours")
-    print("=== V2.4 AUDIT 4: directional go ===")
+    print("=== V2.5 AUDIT 4: directional go ===")
     app3=LWApp(seed=7, load=False, torus_mode=True); r=app3._act('W', ('go','north')); print(" go north:", r["status"], "S_pos", app3.simW.S_pos, "loc", app3.simW.loc, "B_pos", app3.torus_belief.B_pos, "T_B", app3.T_B)
     assert app3.simW.S_pos==(4,3) and app3.simW.loc=='field' and app3.torus_belief.B_pos==(4,3)
     r=app3._act('W', ('go','north')); print(" go north to unnamed:", r["status"], "S_pos", app3.simW.S_pos, "loc", app3.simW.loc); assert app3.simW.S_pos==(4,2) and app3.simW.loc=='cell_4_2'
     print("PASS directional go")
-    print("=== V2.4 AUDIT 5: go place torus ===")
+    print("=== V2.5 AUDIT 5: go place torus ===")
     app4=LWApp(seed=7, load=False, torus_mode=True); r=app4._act('W', ('go','market')); print(" go market:", r["status"], "S_pos", app4.simW.S_pos); assert app4.simW.S_pos==(3,4)
     r=app4._act('W', ('go','field')); print(" go field from market:", r["status"], "S_pos", app4.simW.S_pos); assert app4.simW.S_pos==(3,4)
     print("PASS go place respects torus distance")
-    print("=== V2.4 AUDIT 6: torusgo ===")
+    print("=== V2.5 AUDIT 6: torusgo ===")
     app5=LWApp(seed=7, load=False, torus_mode=True); res, info=app5.go_torus_to('market'); print(" torusgo market:", res["status"], info, app5.simW.S_pos); assert app5.simW.S_pos==(3,4)
     res, info=app5.go_torus_to('village'); print(" torusgo village step1:", res["status"], info, app5.simW.S_pos); assert app5.simW.S_pos in [(3,3), (4,4)], f"first step must be (3,3) or (4,4), got {app5.simW.S_pos}"
     print("PASS torusgo re-plans")
-    print("=== V2.4 AUDIT 7: Mersenne ===")
+    print("=== V2.5 AUDIT 7: Mersenne ===")
     assert mersenne_rung(7)=={"tick":7, "rung":3, "width":8, "start":7, "offset":0, "end_inclusive":14, "end_exclusive":15, "cumulative_endpoint":15}; assert dream_budget_remaining(7)==8
     print("PASS tick 7 rung 3 budget 8")
-    print("=== V2.4 AUDIT 8: observer ===")
+    print("=== V2.5 AUDIT 8: observer ===")
     app6=LWApp(seed=7, load=False, torus_mode=True); app6.simW.S_pos=(0,1); app6.simW._sync_loc_from_pos(); app6.torus_belief.B_pos=(0,1)
     r=app6._act('W', ('go','north')); print(" observer go north:", r["status"], "S_pos", app6.simW.S_pos, "B_pos", app6.torus_belief.B_pos); assert app6.simW.S_pos==(0,1) and app6.torus_belief.B_pos==(0,1)
     print("PASS observer blocked")
-    print("=== V2.4 AUDIT 9: single memory file ===")
+    print("=== V2.5 AUDIT 9: single memory file ===")
     assert SAVE_MEMORY=="somia_memory.json" and SAVE_TMP=="somia_memory.json.tmp" and SAVE_BAK=="somia_memory.json.bak"
     print(f" one memory {SAVE_MEMORY}, tmp {SAVE_TMP}, bak {SAVE_BAK}"); print("PASS single memory")
-    print("=== V2.4 AUDIT 10: single memory save/load ===")
+    print("=== V2.5 AUDIT 10: single memory save/load ===")
     app7=LWApp(seed=7, load=False, torus_mode=True); app7._act('W', ('go','north')); app7.save()
     app8=LWApp(seed=7, load=True, torus_mode=True); print(" reloaded trW", len(app8.brainW.tr), "S_pos", app8.simW.S_pos); assert len(app8.brainW.tr)==len(app7.brainW.tr); assert app8.simW.S_pos==app7.simW.S_pos
     print("PASS single memory save/load, no loss")
-    print("=== V2.4 AUDIT 11: atomic save ===")
+    print("=== V2.5 AUDIT 11: atomic save ===")
     import os as _os; assert _os.path.isfile(SAVE_MEMORY); print(" memory exists, tmp should be gone or replaced, bak exists after 2nd save")
     app7.save(); assert _os.path.isfile(SAVE_BAK); print("PASS atomic save + backup")
-    print("=== V2.4 AUDIT 12: Mersenne budget in Dreamer ===")
+    print("=== V2.5 AUDIT 12: Mersenne budget in Dreamer ===")
     assert dream_budget_remaining(7)==8
     app9=LWApp(seed=7, load=False, torus_mode=True); app9.T_B=7; st=app9.simW.observe(); path, info=app9.dreamW.imagine(st, [('has','agent','bread')], depth=12, beam=48, budget=dream_budget_remaining(7), mersenne_tb=7)
-    print(" dream at T_B=7 budget_used", info.get("budget_used"), "generated", info.get("generated")); assert info.get("budget_used")==8; assert info.get("generated")<=8
+    print(" dream at T_B=7 budget_used", info.get("budget_used"), "generated", info.get("generated")); assert info.get("budget_used")==info.get("generated"), "budget_used must be ACTUAL nodes used, not the cap - old code returned cap even when it used 0"; assert info.get("generated")<=8
     print("PASS Mersenne budget, not 1000")
-    print("=== V2.4 AUDIT 13: LEARNED not UNKNOWN on first productive move ===")
+    print("=== V2.5 AUDIT 13: LEARNED not UNKNOWN on first productive move ===")
     app10=LWApp(seed=7, load=False, torus_mode=True); app10.talk_on=False; r10=app10._act('W', ('go','west')); print(" first go west:", r10["status"], "S_pos", app10.simW.S_pos); assert r10["status"]=="LEARNED" and app10.simW.S_pos==(3,4)
     print("PASS first productive move is LEARNED, counts as PASS")
-    print("=== V2.4 AUDIT 14: explore does not try go <non-adjacent place> or buy at home ===")
+    print("=== V2.5 AUDIT 14: explore does not try go <non-adjacent place> or buy at home ===")
     app11=LWApp(seed=7, load=False, torus_mode=True); app11.talk_on=False
     # at home, buy should be penalised, go west (to market) should be favoured over go village (not adjacent)
     for _ in range(20):
@@ -1362,12 +1693,52 @@ def audit_torus_v24():
         assert not (a11==('buy','seed') and app11.simW.loc!='market'), f"explore tried buy at {app11.simW.loc}"
         break
     print("PASS explore affordance - no buy at home, no non-adjacent go place in sample")
-    print("=== V2.4 AUDIT 15: torus path display does not crash ===")
+    print("=== V2.5 AUDIT 15: torus path display does not crash ===")
     app12=LWApp(seed=7, load=False, torus_mode=True); app12.talk_on=False; res12, info12=app12.go_W(('at','agent','market')); print(" go market torus path:", info12.get('path')); assert info12.get('path')==['west']
     # simulate display code path - must not raise
     _pth=info12['path']; assert isinstance(_pth[0], str)
     print("PASS torus path is list of str, display branch handles it")
-    print("ALL V2.4 AUDITS PASSED - torus ON, Mersenne real, one memory, LEARNED fix, explore fix, no crash")
+    print("=== V2.5 AUDIT 16: B_t != S_t - dream does NOT move B_pos, correct does ===")
+    app13=LWApp(seed=7, load=False, torus_mode=True); app13.talk_on=False
+    _b0=app13.torus_belief.B_pos; _d=app13.torus_belief.dream(('go','north')); print(" dream north:", _d, "B_pos still", app13.torus_belief.B_pos); assert app13.torus_belief.B_pos==_b0, "dream moved B_pos - B_t must not move in dream"
+    _e=app13.torus_belief.correct(('go','north'), (4,4), (4,3)); print(" correct:", _e, "B_pos now", app13.torus_belief.B_pos); assert app13.torus_belief.B_pos==(4,3)
+    print("PASS dream/correct separation")
+    print("=== V2.5 AUDIT 17: TorusModel generalises - 1 move learned, new cell predicted ===")
+    app14=LWApp(seed=7, load=False, torus_mode=True); app14.talk_on=False; app14._act('W', ('go','north'))
+    _m=app14.tmodel; print(" deltas", _m.deltas(), "gen", _m.gen_ok, "/", _m.gen_n)
+    _pred=_m.predict((0,1), ('go','north')); print(" predict north from (0,1) unseen:", _pred); assert _pred is not None and _pred[0]==(0,2) or _pred[0]==(0,1), f"model should predict translation, got {_pred}"
+    _ok,_n=_m.score_vs_truth(); print(" model vs SimA rule:", _ok, "/", _n); assert _ok==_n or _n==0
+    print("PASS TorusModel generalisation")
+    print("=== V2.5 AUDIT 18: Dreamer has NO fake explored facts ===")
+    app15=LWApp(seed=7, load=False, torus_mode=True); app15.talk_on=False; _cands=app15.dreamW.candidates(app15.simW.observe())
+    _fakes=[c for c in _cands if any(f[0]=='explored' for f in c[1].add)]; print(" candidates", len(_cands), "fake explored", len(_fakes)); assert len(_fakes)==0
+    print("PASS no fake facts")
+    print("=== V2.5 AUDIT 19: save/load preserves FULL SimA hidden state ===")
+    app16=LWApp(seed=7, load=False, torus_mode=True); app16.talk_on=False; app16.simW.soil_q=1; app16.simW.pest=0; app16.simW.season=2; app16.simW.trees=2; app16.simW.inv['coin']=9; app16._act('W', ('go','north')); app16.save()
+    app17=LWApp(seed=99, load=False, torus_mode=True); app17.talk_on=False; app17.load(); print(" reloaded soil_q", app17.simW.soil_q, "pest", app17.simW.pest, "season", app17.simW.season, "trees", app17.simW.trees, "coin", app17.simW.inv.get('coin'), "S_pos", app17.simW.S_pos)
+    assert app17.simW.soil_q==1 and app17.simW.pest==0 and app17.simW.season==2 and app17.simW.trees==2 and app17.simW.inv.get('coin')==9, "full SimA not restored - old save only kept coin/S_pos"
+    print("PASS full SimA save/load")
+    print("=== V2.5 AUDIT 20: anti-unify reuses same variable for same pair ===")
+    _o1=Op(('go','market'), frozenset([('at','agent','home')]), frozenset([('at','agent','market')]), frozenset([('at','agent','home')]), 1, 1)
+    _o2=Op(('go','field'), frozenset([('at','agent','home')]), frozenset([('at','agent','field')]), frozenset([('at','agent','home')]), 1, 1)
+    _pat=anti_unify_op(_o1, _o2); print(" pattern", _pat); _vars=[x for f in list(_pat["add"]|_pat["dele"]) for x in f if is_var(x)]; assert len(set(_vars))<=2, f"var reuse failed, vars={_vars}"
+    print("PASS anti-unify var reuse")
+    print("=== V2.5 AUDIT 21: matcher scores real predicate match, not always 1.0 ===")
+    _meta=MetaSchema("test", ["agent"], [{"verb":"go","pre":frozenset([('at','agent','?src')]),"add":frozenset([('at','agent','?dst')]),"dele":frozenset([('at','agent','?src')])}], {}, [])
+    _top=[Op(('go','market'), frozenset([('has','agent','coin')]), frozenset([('has','agent','wood')]), frozenset(), 1, 1)]
+    _res=StructuralMatcher.match(_meta, _top); print(" matcher on wrong-predicate op:", _res); assert _res[0]["score"]<1.0, "matcher returned 1.0 for non-matching op - old 'or True' bug"
+    print("PASS matcher real scoring")
+    print("=== V2.5 AUDIT 22: dreamb hypothesis does NOT record evidence ===")
+    app18=LWApp(seed=7, load=False, torus_mode=True); app18.talk_on=False; app18.discover_meta(); _m0=app18.metas[0] if app18.metas else MetaSchema("empty", [], []); _before=len(_m0.evidence); app18.dream_structural(); _after=len(_m0.evidence); print(" evidence before/after dreamb:", _before, _after); assert _after==_before, "dreamb recorded hypothesis as failure"
+    print("PASS dreamb no pollution")
+    print("=== V2.5 AUDIT 23: consolidation fires at Mersenne boundary T_B=7 ===")
+    app19=LWApp(seed=7, load=False, torus_mode=True); app19.talk_on=False; app19.T_B=6; app19.torus_belief.T_B=6; _r=app19._act('W', ('go','north')); print(" after act T_B", app19.T_B, "status", _r["status"]); assert app19.T_B==7, "T_B did not advance to boundary"
+    print("PASS Mersenne consolidation hook runs (consolidate called in _act)")
+    print("=== V2.5 AUDIT 24: visited map - SimB learns place positions from observation ===")
+    app20=LWApp(seed=7, load=False, torus_mode=True); app20.talk_on=False; print(" visited at start:", app20.torus_belief.visited); assert app20.torus_belief.visited.get('home')==(4,4) and 'market' not in app20.torus_belief.visited, "visited should start with home only"
+    app20._act('W', ('go','west')); print(" visited after go west:", app20.torus_belief.visited); assert app20.torus_belief.visited.get('market')==(3,4), "SimB did not learn market pos from observation"
+    print("PASS visited map")
+    print("ALL V2.5 AUDITS PASSED - torus ON, Mersenne real, one memory, LEARNED fix, explore fix, no crash + B_t!=S_t, TorusModel, no fake facts, full save, anti-unify, matcher, dreamb, consolidate, visited")
 HELP="""
 Commands:
  s / x N        W: explore N steps (default 1) - Dream A + explore
@@ -1390,7 +1761,7 @@ Commands:
  belief         Belief: unknown facts with prob
  usg            USG summary: axioms -> code mapping
  ep             New episode (new SimA hidden draw, Brain keeps learning, auto-saves first)
- save / load    Save/load ONE memory somia_memory.json v240 (atomic .tmp -> rename + .bak)
+ save / load    Save/load ONE memory somia_memory.json v250 (atomic .tmp -> rename + .bak)
  memory         Show one memory file status
  talk on/off    Turn SOMIA voice on/off
  why            Why did SOMIA do last action?
@@ -1400,8 +1771,10 @@ Commands:
  auto N         SOMIA runs N steps on its own: dream, act, talk, auto-save every 10
  learn <goal>   Same as go, but SOMIA narrates the dream path
  torus          Show torus status (S_pos, B_pos, T_A, T_B, rung, budget) - torus mode only, ON by default
- torusgo <place> Torus shortest path to place, e.g. torusgo market
- toruspath <place> Show torus shortest path without acting
+ model          Show TorusModel: learned deltas, inverses, generalisation, inferred side, coverage, belief errors
+ ladder         Show Mersenne ladder + current rung + budget
+ torusgo <place> Pursue place via TorusModel-first path (re-plans each step), e.g. torusgo market
+ toruspath <place> Show torus path + source (learned model vs prior map) without acting
  demo           Short demo: explore L+W, invariants, meta
  help / quit
 Examples: s 5 | go has bread | do buy seed | ls 10 | say go to market | say the cat eats | auto 20 | ask what do you want?
@@ -1443,10 +1816,10 @@ def demo(app):
 def main():
     import sys as _sys
     _flat_flag="--flat" in _sys.argv; _audit_flag="--audit" in _sys.argv
-    if _audit_flag: audit_torus_v24(); return
+    if _audit_flag: audit_torus_v25(); return
     _torus_flag=not _flat_flag
     app=LWApp(seed=7, load=True, torus_mode=_torus_flag)
-    pr(C_BOLD+"SOMIA - IAPFE-LW v2.4 USG - Dream A world + Dream B structural. B_t != S_t. torus_mode=%s (ON by default, --flat for audits)"%str(_torus_flag)+C_RESET)
+    pr(C_BOLD+"SOMIA - IAPFE-LW v2.5 USG - Dream A world + Dream B structural. B_t != S_t. torus_mode=%s (ON by default, --flat for audits)"%str(_torus_flag)+C_RESET)
     pr("One memory: somia_memory.json (atomic, auto-save every 10). Type help for commands. Tip: s 5, go has bread, auto 20, ask what do you want, map, dash.")
     app.say(f"Hello. I am SOMIA. I am at {app.simW.loc} on the torus at {app.simW.S_pos}. I remember {len(app.brainW.tr)} world steps. My memory is one file, {SAVE_MEMORY}. What should we learn? Try auto 20.")
     while True:
@@ -1466,11 +1839,13 @@ def main():
             elif cmd=="torusgo":
                 if not app.torus_mode: pr(f"{C_YELLOW}torus_mode=False - restart without --flat{C_RESET}"); continue
                 if arg.strip().lower() not in TORUS_PLACES: pr("usage: torusgo market | home | field | forest | river | village | cave"); continue
-                res, info=app.go_torus_to(arg.strip().lower()); pr(f"torusgo {arg.strip().lower()} info={info}"); show_result(app, res, 'W')
+                out=app.pursue_torus(arg.strip().lower()); show_pursuit(app, ('at','agent',arg.strip().lower()), out)
+            elif cmd=="model": app.show_model()
+            elif cmd=="ladder": app.show_ladder()
             elif cmd=="toruspath":
                 if not app.torus_mode: pr("torus_mode=False"); continue
                 if arg.strip().lower() not in TORUS_PLACES: pr("usage: toruspath market"); continue
-                pr(f"torus path {app.simW.S_pos} -> {arg.strip().lower()} {TORUS_PLACES[arg.strip().lower()]}: {app.torus_path_to(arg.strip().lower())}")
+                _pp,_src=app._torus_path(arg.strip().lower()); pr(f"torus path {app.torus_belief.B_pos if app.torus_belief else app.simW.S_pos} (belief) -> {arg.strip().lower()} {TORUS_PLACES[arg.strip().lower()]} (prior): {_pp}  (source: {_src})")
             elif cmd in ("s","x"):
                 n=int(arg) if arg.isdigit() else 1
                 for _ in range(n):

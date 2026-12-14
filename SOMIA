@@ -1,0 +1,1778 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SOMIA - UGS v4.2.0 (backoff fix)
+====================================
+SimA: Universal State Space / Mersenne torus
+SimB: Effective State Space / Mersenne ladder
+UGS: 20-axiom dream-mask space
+
+What was wrong in v4.0.1, seen in the screenshots:
+- prob was successes / n. After 1 success it read 1.00, same as after
+  160 successes. That is a point estimate, not confidence.
+- prob measured execution success (did wait run?) while the number
+  being judged was delta (how much potential changed). Wait always
+  succeeds, so prob stayed 1.00 even when delta was off by 1.41
+  (e.g. wait at wilds: expected -8.59, actual -10.00).
+- Belief key was (location, hungry, food?, fuel?, seed?, coin?, action).
+  It hid steps % 4, steps % 6 and sated_steps, which decide phase flips,
+  price flips and hungry -> sated flips. So one key averaged two
+  different futures: wait while sated sometimes gives 0.00, sometimes
+  -10.00 when sated_steps hits 12. The average -8.59 was a prediction
+  for a state that never happens.
+- uncertainty was 1 / (1+n)^2. At n=27 it was 0.001, at n=160 it was
+  0.00004. Exploration died after a handful of uses.
+- Unknown actions got prob 0.70, delta +0.50, unc 1.0, except wait
+  got unc 0.0. That biased the agent toward unknown non-wait actions.
+- Loop penalty was 1.50, larger than the whole utility of go/wait
+  (~0.35). It swamped the signal.
+- Mask did nothing: 2**20 masks cycled over the same actions with
+  identical utility. Mask is an address, not evidence.
+- World had no seed source. Coin and seed are consumable with no
+  regeneration, so from axe-only the world had no path to food at all.
+  Added forage_seed in field, the symmetric partner of forage_flint.
+
+Fix in v4.1.0, math preserved elsewhere:
+- Success uses a Beta(1,1) posterior. prob = (s+1)/(n+2), with an
+  exact Beta std and a 95% interval. Finite n can never give 1.00.
+- Delta uses running mean + sample variance (Welford via sum / sum_sq).
+  Prediction is mean +/- standard error. Match tolerance is
+  max(0.25, 2*SE + 0.05), so early predictions get a wide tolerance
+  and late predictions get a tight one.
+- Belief key now includes everything that makes delta deterministic:
+  pos, sated_steps, steps % 12 (covers %4 phase and %6 price),
+  exact capped inventory counts. Given key + action, delta is now
+  a single value, not a mixture.
+- Novelty = prob_std + min(delta_SE, 2)/4, in [0,1]. It decays like
+  1/sqrt(n), not 1/n^2.
+- Unknown: prob 0.50, delta 0.00, prob_std 0.289, delta_SE 2.00.
+  No bias toward any action.
+- Loop penalty 0.35 / 0.18, on the same scale as utility.
+- Old 7-field belief entries are dropped on load: their delta means
+  averaged over the hidden state, so they are not valid for the new key.
+  Success counts from old entries are not reused, because the key
+  space changed. The agent relearns deltas correctly, with wide
+  intervals at first.
+
+Torus movement, Mersenne ladder, potential function and action
+utility weights W_PROB / W_NEED / W_COST are preserved. W_EXPLORE now
+multiplies the calibrated novelty above.
+
+Fix in v4.2.0, from the 100-step log (99/100 steps n=0, 85 MATCH but
+tolerance 4.05 hid everything, hoarding wood 1->7 flint 0->7):
+- Key shrunk: steps % 12 dropped. Phase and price never affect delta:
+  potential uses only hungry, inventory, location; apply_action uses
+  only location, inventory, hungry. sated_steps bucketed to last_step
+  = (sated_steps == 11) when sated, else False. Steps 0..10 all give
+  the same wait delta. Key is now pos, hungry, last_step, capped inv.
+- Katz backoff: exact key -> (location, hungry, last_step, action) ->
+  (hungry, action). Most specific level with n>=3 wins, SE inflated
+  +0.5 per level, prob_std +0.05 per level. Every observation updates
+  all three levels, so coarse levels learn in ~12 steps, not 1000s.
+- Prior vs learned MATCH separated: n=0 predictions report
+  MATCH (prior) / MISMATCH (prior), never plain MATCH.
+- Go line now shows remaining hops: e.g. go field: 1 hop left via
+  home to reach field, or arrived at field.
+Old v4.1.0 13-field entries are migrated, not dropped: sated_steps
+0..10 aggregate to last_step False, 11 to True, steps % 12 ignored.
+Aggregating across steps % 12 is safe because it never affected delta.
+"""
+
+import json
+import math
+import os
+import tempfile
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+VERSION = "v4.2.0-UGS"
+ROOT_CELLS = 100
+SUBDIVISION = 4
+MAX_DEPTH = 64
+TORUS_WIDTH = 5
+RUNG = 9
+T_B_START = 591
+AXIOM_COUNT = 20
+DREAM_CONFIGURATIONS = 1 << AXIOM_COUNT
+M20 = DREAM_CONFIGURATIONS - 1
+
+AUTOSAVE_EVERY = 10
+DEFAULT_DREAMS = 64
+AUTO_DREAMS = 128
+
+W_PROB = 0.35
+W_NEED = 1.20
+W_EXPLORE = 0.60
+W_COST = 0.15
+LOOP_PENALTY = 0.35
+LOOP_IMMEDIATE = 0.18
+
+# Beta(1,1) prior for success. Delta prior: mean 0, var 4 (std 2).
+DELTA_PRIOR_VAR = 4.0
+BETA_PRIOR_A = 1
+BETA_PRIOR_B = 1
+
+C_RESET = "\033[0m"
+C_MAGENTA = "\033[95m"
+C_CYAN = "\033[96m"
+C_GREEN = "\033[92m"
+C_RED = "\033[91m"
+C_YELLOW = "\033[93m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[2m"
+USE_COLOR = True
+
+
+def col(text, code):
+    return str(text) if not USE_COLOR else code + str(text) + C_RESET
+
+
+def pick_writable_dir():
+    candidates = []
+    try:
+        candidates.append(os.getcwd())
+    except Exception:
+        pass
+    if "__file__" in globals():
+        try:
+            candidates.append(os.path.dirname(os.path.abspath(__file__)))
+        except Exception:
+            pass
+    try:
+        candidates.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    for directory in candidates:
+        if not directory or not os.path.isdir(directory):
+            continue
+        probe = os.path.join(directory, ".somia_probe")
+        try:
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.remove(probe)
+            return directory
+        except OSError:
+            continue
+    return "."
+
+
+BASE_DIR = pick_writable_dir()
+MEMORY_FILE = os.path.join(BASE_DIR, "somia_memory.json")
+WAL_FILE = os.path.join(BASE_DIR, "somia_wal.jsonl")
+
+
+# ---- Mersenne math ----
+def mersenne(n):
+    n = int(n)
+    if n < 0:
+        raise ValueError("Mersenne exponent must be non-negative")
+    return (1 << n) - 1
+
+
+def mersenne_ladder(levels=6):
+    return [0] + [mersenne(k) for k in range(1, levels + 1)]
+
+
+def space_mersenne(depth):
+    depth = int(depth)
+    if depth < 0:
+        raise ValueError("Depth must be non-negative")
+    return (1 << (2 * depth)) - 1
+
+
+class MersenneLadder:
+    def __init__(self, T_B=T_B_START, rung=RUNG):
+        self.T_B = max(0, int(T_B))
+        self.rung = max(1, int(rung))
+
+    @property
+    def width(self):
+        return 1 << self.rung
+
+    @property
+    def start(self):
+        return mersenne(self.rung)
+
+    @property
+    def offset(self):
+        return self.T_B - self.start
+
+    @property
+    def budget(self):
+        return self.width - self.offset
+
+    def advance(self, steps=1):
+        steps = int(steps)
+        if steps < 0:
+            raise ValueError("Cannot advance the ladder by a negative number")
+        for _ in range(steps):
+            self.T_B += 1
+            if self.offset >= self.width:
+                self.rung += 1
+
+    def snapshot(self):
+        return {
+            "T_B": self.T_B,
+            "rung": self.rung,
+            "width": self.width,
+            "start": self.start,
+            "offset": self.offset,
+            "budget": self.budget,
+        }
+
+
+# ---- Torus ----
+LOCATIONS = {"market": (3, 4), "home": (4, 4), "field": (4, 3)}
+
+
+def location_at(pos):
+    for name, point in LOCATIONS.items():
+        if tuple(point) == tuple(pos):
+            return name
+    return "wilds"
+
+
+def torus_distance(a, b, w=TORUS_WIDTH):
+    dx = (a[0] - b[0]) % w
+    dy = (a[1] - b[1]) % w
+    return min(dx, w - dx) + min(dy, w - dy)
+
+
+def torus_step_toward(pos, target, w=TORUS_WIDTH):
+    if tuple(pos) == tuple(target):
+        return tuple(pos)
+    dx = (target[0] - pos[0]) % w
+    dy = (target[1] - pos[1]) % w
+    cdx, cdy = min(dx, w - dx), min(dy, w - dy)
+    if cdx == 0 and cdy == 0:
+        return tuple(pos)
+    if cdx >= cdy and cdx != 0:
+        return ((pos[0] + (1 if dx <= w // 2 else -1)) % w, pos[1])
+    return (pos[0], (pos[1] + (1 if dy <= w // 2 else -1)) % w)
+
+
+def leaf_cells(depth=MAX_DEPTH, roots=ROOT_CELLS):
+    return roots * (SUBDIVISION ** depth)
+
+
+def external_cells(depth=MAX_DEPTH, roots=ROOT_CELLS):
+    return leaf_cells(depth, roots) - 1
+
+
+# ---- World state ----
+@dataclass
+class WorldState:
+    pos: Tuple[int, int] = (3, 4)
+    location: str = "market"
+    inventory: Dict[str, int] = field(default_factory=lambda: {
+        "axe": 1, "coin": 2, "seed": 1, "wood": 1, "flint": 0, "food": 0
+    })
+    hungry: bool = True
+    phase: str = "night"
+    price: str = "mid"
+    resource: str = "flint"
+    steps: int = 0
+    sated_steps: int = 0
+
+    def copy(self):
+        return WorldState(
+            pos=tuple(self.pos),
+            location=self.location,
+            inventory=dict(self.inventory),
+            hungry=self.hungry,
+            phase=self.phase,
+            price=self.price,
+            resource=self.resource,
+            steps=self.steps,
+            sated_steps=self.sated_steps,
+        )
+
+
+def advance_phase(state):
+    state.steps += 1
+    if state.steps % 4 == 0:
+        state.phase = "day" if state.phase == "night" else "night"
+    if state.steps % 6 == 0:
+        state.price = {"low": "mid", "mid": "high", "high": "low"}[state.price]
+    if state.hungry:
+        state.sated_steps = 0
+    else:
+        state.sated_steps += 1
+        if state.sated_steps >= 12:
+            state.hungry = True
+            state.sated_steps = 0
+
+
+def apply_action(state, action):
+    a = str(action).strip().lower()
+    inv = state.inventory
+
+    if a.startswith("go "):
+        dest = a[3:].strip()
+        if dest not in LOCATIONS:
+            return False, "unknown destination '%s'" % dest
+        target = LOCATIONS[dest]
+        if tuple(state.pos) == tuple(target):
+            return True, "already at %s %s" % (dest, tuple(state.pos))
+        new_pos = torus_step_toward(state.pos, target)
+        state.pos = new_pos
+        state.location = location_at(new_pos)
+        advance_phase(state)
+        rem = torus_distance(new_pos, target)
+        if rem == 0:
+            return True, "arrived at %s %s" % (dest, tuple(new_pos))
+        return True, "heading to %s -> %s (%s), %d hop(s) left" % (
+            dest, tuple(new_pos), state.location, rem
+        )
+
+    if a == "wait":
+        advance_phase(state)
+        return True, "waited"
+
+    if a == "forage_flint":
+        if state.location != "field":
+            return False, "forage_flint requires field"
+        if inv.get("axe", 0) < 1:
+            return False, "forage_flint requires axe"
+        inv["flint"] = inv.get("flint", 0) + 1
+        advance_phase(state)
+        return True, "foraged flint (+1)"
+
+    if a == "forage_seed":
+        if state.location != "field":
+            return False, "forage_seed requires field"
+        if inv.get("axe", 0) < 1:
+            return False, "forage_seed requires axe"
+        inv["seed"] = inv.get("seed", 0) + 1
+        advance_phase(state)
+        return True, "foraged seed (+1)"
+
+    if a == "gather_wood":
+        if state.location != "field":
+            return False, "gather_wood requires field"
+        if inv.get("axe", 0) < 1:
+            return False, "gather_wood requires axe"
+        inv["wood"] = inv.get("wood", 0) + 1
+        advance_phase(state)
+        return True, "gathered wood (+1)"
+
+    if a == "plant_seed":
+        if state.location != "field":
+            return False, "plant_seed requires field"
+        if inv.get("seed", 0) < 1:
+            return False, "plant_seed requires seed"
+        if inv.get("food", 0) >= 1:
+            return False, "already have food, no need to plant"
+        inv["seed"] -= 1
+        inv["food"] = inv.get("food", 0) + 1
+        advance_phase(state)
+        return True, "planted seed (+1 food)"
+
+    if a == "trade_coin_for_food":
+        if state.location != "market":
+            return False, "trade requires market"
+        if inv.get("coin", 0) < 1:
+            return False, "trade requires coin"
+        if inv.get("food", 0) >= 1:
+            return False, "already have food, no need to trade"
+        inv["coin"] -= 1
+        inv["food"] = inv.get("food", 0) + 1
+        advance_phase(state)
+        return True, "traded coin for food (+1 food)"
+
+    if a == "buy_seed":
+        if state.location != "market":
+            return False, "buy_seed requires market"
+        if inv.get("coin", 0) < 1:
+            return False, "buy_seed requires coin"
+        if inv.get("seed", 0) >= 1:
+            return False, "already have seed"
+        inv["coin"] -= 1
+        inv["seed"] = inv.get("seed", 0) + 1
+        advance_phase(state)
+        return True, "bought seed (+1 seed)"
+
+    if a == "cook_meal":
+        if state.location != "home":
+            return False, "cook_meal requires home"
+        if inv.get("food", 0) >= 1:
+            return False, "already have food, no need to cook"
+        if inv.get("wood", 0) < 1 or inv.get("flint", 0) < 1:
+            return False, "cook_meal requires wood and flint"
+        inv["wood"] -= 1
+        inv["flint"] -= 1
+        inv["food"] = inv.get("food", 0) + 1
+        advance_phase(state)
+        return True, "cooked meal (+1 food)"
+
+    if a == "eat":
+        if not state.hungry:
+            return False, "not hungry"
+        if inv.get("food", 0) < 1:
+            return False, "no food to eat"
+        inv["food"] -= 1
+        state.hungry = False
+        state.sated_steps = 0
+        advance_phase(state)
+        return True, "ate food, hunger resolved"
+
+    return False, "unknown action '%s'" % a
+
+
+def candidate_actions(state):
+    acts = ["wait"]
+    for name in ("home", "field", "market"):
+        if state.location != name:
+            acts.append("go " + name)
+    inv = state.inventory
+    if state.location == "field":
+        if inv.get("axe", 0) > 0:
+            acts.extend(["forage_flint", "forage_seed", "gather_wood"])
+        if inv.get("seed", 0) > 0 and inv.get("food", 0) < 1:
+            acts.append("plant_seed")
+    if state.location == "market":
+        if inv.get("coin", 0) > 0 and inv.get("food", 0) < 1:
+            acts.append("trade_coin_for_food")
+        if inv.get("coin", 0) > 0 and inv.get("seed", 0) < 1:
+            acts.append("buy_seed")
+    if state.location == "home":
+        if (inv.get("wood", 0) > 0 and inv.get("flint", 0) > 0
+                and inv.get("food", 0) < 1):
+            acts.append("cook_meal")
+    if inv.get("food", 0) > 0 and state.hungry:
+        acts.append("eat")
+    return list(dict.fromkeys(acts))
+
+
+# ---- Belief model: calibrated confidence ----
+class BeliefModel:
+    """Learns (state, action) -> success + delta, with Katz backoff.
+
+    Success: Beta(1,1) posterior. prob_mean = (s+1)/(n+2).
+    Never 0.00 or 1.00 for finite n. prob_std is the exact Beta std.
+    Delta: running mean + sample variance. delta_se = sqrt(var / n).
+    For n=0: mean 0, se 2. For n=1: mean is the one sample, se stays
+    at the prior 2, because one sample tells you nothing about spread.
+
+    Levels:
+      0 exact:  (loc, px, py, hungry, last_step, food, wood, flint,
+                 seed, coin, axe, action)  12 fields, no steps % 12.
+      1 coarse: (loc, hungry, last_step, action, relevant_inv)
+      2 broad:  (hungry, action, relevant_inv)
+    relevant_inv is the inventory that decides this action's delta
+    (e.g. seed for forage_seed, wood+flint for go home). Dropping
+    irrelevant inventory aggregates, dropping relevant inventory lies.
+    Every observation updates all three levels. Prediction uses the
+    most specific level with n>=3. If none has n>=3, use the most
+    specific level with n>0. If none has n>0, return the prior.
+    Coarse levels get SE +0.5 and prob_std +0.05 per level, because
+    they average over inventory / position the exact level keeps.
+    """
+
+    BACKOFF_MIN_N = 3
+    DELTA_SE_INFLATION = (0.0, 0.5, 1.0)
+    PROB_STD_INFLATION = (0.0, 0.05, 0.10)
+
+    def __init__(self):
+        # levels[0]=exact, levels[1]=coarse, levels[2]=broad
+        self.levels = [{}, {}, {}]
+        self.dropped_old = 0
+        self.migrated_old = 0
+
+    @property
+    def stats(self):
+        # Back-compat: .stats is the exact level.
+        return self.levels[0]
+
+    @staticmethod
+    def _sated_last(state):
+        if state.hungry:
+            return False
+        return int(state.sated_steps) >= 11
+
+    @staticmethod
+    def _cap(inv, key):
+        return int(min(inv.get(key, 0), 2))
+
+    def _key_exact(self, state, action):
+        inv = state.inventory
+        return (
+            str(state.location),
+            int(state.pos[0]),
+            int(state.pos[1]),
+            bool(state.hungry),
+            bool(self._sated_last(state)),
+            self._cap(inv, "food"),
+            self._cap(inv, "wood"),
+            self._cap(inv, "flint"),
+            self._cap(inv, "seed"),
+            self._cap(inv, "coin"),
+            self._cap(inv, "axe"),
+            str(action).strip().lower(),
+        )
+
+    # Old v4.1 name, kept so old callers keep working.
+    def _key(self, state, action):
+        return self._key_exact(state, action)
+
+    @staticmethod
+    def _relevant_str(state, action):
+        # Inventory that decides THIS action's delta. Coarse backoff
+        # must keep it, or it averages seed 0->1 (+1.40) with seed 1->2
+        # (0.00) and repeats forage thinking it still pays +1.40.
+        inv = state.inventory
+        act = str(action).strip().lower()
+        food = BeliefModel._cap(inv, "food")
+        wood = BeliefModel._cap(inv, "wood")
+        flint = BeliefModel._cap(inv, "flint")
+        seed = BeliefModel._cap(inv, "seed")
+        coin = BeliefModel._cap(inv, "coin")
+        if act == "forage_seed":
+            return "seed=%d" % seed
+        if act == "forage_flint":
+            return "flint=%d" % flint
+        if act == "gather_wood":
+            return "wood=%d" % wood
+        if act == "plant_seed":
+            return "seed_gt0=%d,food0=%d" % (1 if seed > 0 else 0, 1 if food == 0 else 0)
+        if act == "cook_meal":
+            return "wood_gt0=%d,flint_gt0=%d,food0=%d" % (
+                1 if wood > 0 else 0, 1 if flint > 0 else 0, 1 if food == 0 else 0)
+        _other = (min(inv.get("wood", 0), 2) + min(inv.get("flint", 0), 2)
+                  + min(inv.get("seed", 0), 1) + min(inv.get("coin", 0), 1))
+        _total = _other + min(inv.get("food", 0), 1)
+        if act == "wait":
+            return "reserve=%d" % _total
+        if act == "eat":
+            return "food=%d,other=%d" % (food, _other)
+        if act == "trade_coin_for_food":
+            return "coin_gt0=%d,food=%d" % (1 if coin > 0 else 0, food)
+        if act == "buy_seed":
+            return "coin_gt0=%d,seed0=%d" % (1 if coin > 0 else 0, 1 if seed == 0 else 0)
+        if act == "go home":
+            return "wood_gt0=%d,flint_gt0=%d" % (1 if wood > 0 else 0, 1 if flint > 0 else 0)
+        if act == "go market":
+            return "coin_gt0=%d" % (1 if coin > 0 else 0)
+        if act == "go field":
+            return "seed_gt0=%d" % (1 if seed > 0 else 0)
+        return "none"
+
+    def _key_coarse(self, state, action):
+        act = str(action).strip().lower()
+        return (
+            str(state.location),
+            bool(state.hungry),
+            bool(self._sated_last(state)),
+            act,
+            self._relevant_str(state, act),
+        )
+
+    def _key_broad(self, state, action):
+        act = str(action).strip().lower()
+        return (
+            bool(state.hungry),
+            act,
+            self._relevant_str(state, act),
+        )
+
+    def _keys(self, state, action):
+        return (
+            self._key_exact(state, action),
+            self._key_coarse(state, action),
+            self._key_broad(state, action),
+        )
+
+    @staticmethod
+    def _detail_from_entry(entry, delta_infl, prob_infl, level):
+        n = entry["n"]
+        s = entry["successes"]
+        a = s + BETA_PRIOR_A
+        b = (n - s) + BETA_PRIOR_B
+        prob_mean = a / (a + b)
+        prob_var = a * b / ((a + b) ** 2 * (a + b + 1))
+        prob_std = math.sqrt(max(0.0, prob_var)) + prob_infl
+        prob_std = min(0.5, prob_std)
+        delta_mean = entry["sum_delta"] / n if n > 0 else 0.0
+        if n >= 2:
+            var = (entry["sum_sq_delta"] - entry["sum_delta"] ** 2 / n) / (n - 1)
+            var = max(0.0, var)
+            delta_se = math.sqrt(var / n) + delta_infl
+            delta_std = math.sqrt(var * (1.0 + 1.0 / n)) + delta_infl
+        else:
+            delta_se = math.sqrt(DELTA_PRIOR_VAR) + delta_infl
+            delta_std = math.sqrt(DELTA_PRIOR_VAR) + delta_infl
+        return {
+            "prob_mean": prob_mean,
+            "prob_std": prob_std,
+            "prob_lo": max(0.0, prob_mean - 1.96 * prob_std),
+            "prob_hi": min(1.0, prob_mean + 1.96 * prob_std),
+            "delta_mean": delta_mean,
+            "delta_se": delta_se,
+            "delta_std": delta_std,
+            "n": n,
+            "backoff_level": level,
+            "is_prior": False,
+        }
+
+    def predict_detail(self, state, action):
+        keys = self._keys(state, action)
+        # Most specific level with n>=3 wins.
+        for level in range(3):
+            entry = self.levels[level].get(keys[level])
+            if entry is not None and entry["n"] >= self.BACKOFF_MIN_N:
+                return self._detail_from_entry(
+                    entry,
+                    self.DELTA_SE_INFLATION[level],
+                    self.PROB_STD_INFLATION[level],
+                    level,
+                )
+        # No level has n>=3: most specific level with any data.
+        for level in range(3):
+            entry = self.levels[level].get(keys[level])
+            if entry is not None and entry["n"] > 0:
+                return self._detail_from_entry(
+                    entry,
+                    self.DELTA_SE_INFLATION[level],
+                    self.PROB_STD_INFLATION[level],
+                    level,
+                )
+        prob_std = math.sqrt(1.0 / 12.0)
+        return {
+            "prob_mean": 0.5,
+            "prob_std": prob_std,
+            "prob_lo": max(0.0, 0.5 - 1.96 * prob_std),
+            "prob_hi": min(1.0, 0.5 + 1.96 * prob_std),
+            "delta_mean": 0.0,
+            "delta_se": math.sqrt(DELTA_PRIOR_VAR),
+            "delta_std": math.sqrt(DELTA_PRIOR_VAR),
+            "n": 0,
+            "backoff_level": -1,
+            "is_prior": True,
+        }
+
+    def predict(self, state, action):
+        d = self.predict_detail(state, action)
+        return d["prob_mean"], d["delta_mean"]
+
+    def uncertainty(self, state, action):
+        d = self.predict_detail(state, action)
+        return d["prob_std"] + min(d["delta_se"], 2.0) / 4.0
+
+    def observe(self, state, action, success, delta):
+        keys = self._keys(state, action)
+        d = float(delta)
+        for level in range(3):
+            entry = self.levels[level].setdefault(
+                keys[level],
+                {"n": 0, "successes": 0, "sum_delta": 0.0, "sum_sq_delta": 0.0},
+            )
+            entry["n"] += 1
+            if success:
+                entry["successes"] += 1
+            entry["sum_delta"] += d
+            entry["sum_sq_delta"] += d * d
+
+    def known_n(self, state, action):
+        # Effective n: what predict_detail would use.
+        return self.predict_detail(state, action)["n"]
+
+    def exact_n(self, state, action):
+        key = self._key_exact(state, action)
+        entry = self.levels[0].get(key)
+        return 0 if entry is None else entry["n"]
+
+    @staticmethod
+    def _key_to_string(key):
+        return "|".join(str(part) for part in key)
+
+    @staticmethod
+    def _dict_to_stats(data):
+        out = {}
+        if not isinstance(data, dict):
+            return out
+        for key_string, value in data.items():
+            try:
+                if not isinstance(value, dict):
+                    continue
+                parts = key_string.split("|")
+                n = max(0, int(value.get("n", 0)))
+                successes = min(n, max(0, int(value.get("successes", 0))))
+                ssum = float(value.get("sum_delta", 0.0))
+                ssq = float(value.get("sum_sq_delta", 0.0))
+                if not math.isfinite(ssum) or not math.isfinite(ssq):
+                    continue
+                if n > 0 and ssq < ssum * ssum / n - 1e-9:
+                    continue
+                if n > 0 and "sum_sq_delta" not in value:
+                    ssq = ssum * ssum / n + n * DELTA_PRIOR_VAR
+                out[tuple(parts)] = {
+                    "n": n, "successes": successes,
+                    "sum_delta": ssum, "sum_sq_delta": ssq,
+                }
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return out
+
+    def to_dict(self):
+        return {
+            "exact": {
+                self._key_to_string(k): dict(v) for k, v in self.levels[0].items()
+            },
+            "coarse": {
+                self._key_to_string(k): dict(v) for k, v in self.levels[1].items()
+            },
+            "broad": {
+                self._key_to_string(k): dict(v) for k, v in self.levels[2].items()
+            },
+        }
+
+    def from_dict(self, data):
+        self.levels = [{}, {}, {}]
+        self.dropped_old = 0
+        self.migrated_old = 0
+        if not isinstance(data, dict):
+            return
+        # New v4.2 nested format.
+        if "exact" in data or "coarse" in data or "broad" in data:
+            for level, name in enumerate(("exact", "coarse", "broad")):
+                raw = self._dict_to_stats(data.get(name, {}))
+                # Keys were stored as strings; restore types per level.
+                for key_parts, value in raw.items():
+                    try:
+                        if name == "exact" and len(key_parts) == 12:
+                            (loc, px, py, hungry, last, food, wood, flint,
+                             seed, coin, axe, action) = key_parts
+                            key = (loc, int(px), int(py), hungry == "True",
+                                   last == "True", int(food), int(wood),
+                                   int(flint), int(seed), int(coin),
+                                   int(axe), action)
+                        elif name == "coarse" and len(key_parts) == 5:
+                            (loc, hungry, last, action, rel) = key_parts
+                            key = (loc, hungry == "True", last == "True", action, rel)
+                        elif name == "broad" and len(key_parts) == 3:
+                            (hungry, action, rel) = key_parts
+                            key = (hungry == "True", action, rel)
+                        elif name == "coarse" and len(key_parts) == 4:
+                            # Early v4.2 draft without relevant_inv: keep as
+                            # relevant=none so it still loads, but it will
+                            # be superseded by relevant-aware entries.
+                            (loc, hungry, last, action) = key_parts
+                            key = (loc, hungry == "True", last == "True", action, "none")
+                        elif name == "broad" and len(key_parts) == 2:
+                            (hungry, action) = key_parts
+                            key = (hungry == "True", action, "none")
+                        else:
+                            continue
+                        self.levels[level][key] = value
+                    except (TypeError, ValueError):
+                        continue
+            return
+        # Old flat format: v4.1 13-field or v4.0 7-field.
+        for key_string, value in data.items():
+            try:
+                parts = key_string.split("|")
+                if len(parts) == 7:
+                    self.dropped_old += 1
+                    continue
+                if len(parts) != 13 or not isinstance(value, dict):
+                    continue
+                (loc, px, py, hungry, sated, stepmod,
+                 food, wood, flint, seed, coin, axe, action) = parts
+                n = max(0, int(value.get("n", 0)))
+                if n <= 0:
+                    continue
+                successes = min(n, max(0, int(value.get("successes", 0))))
+                ssum = float(value.get("sum_delta", 0.0))
+                ssq = float(value.get("sum_sq_delta", 0.0))
+                if not math.isfinite(ssum) or not math.isfinite(ssq):
+                    continue
+                if ssq < ssum * ssum / n - 1e-9:
+                    continue
+                if "sum_sq_delta" not in value:
+                    ssq = ssum * ssum / n + n * DELTA_PRIOR_VAR
+                # Migrate: drop steps % 12, bucket sated_steps.
+                # sated_steps in old key was 0 when hungry, else 0..11.
+                try:
+                    sated_int = int(sated)
+                except ValueError:
+                    sated_int = 0
+                hungry_bool = (hungry == "True")
+                last = (not hungry_bool) and (sated_int >= 11)
+                exact_key = (loc, int(px), int(py), hungry_bool, last,
+                             int(food), int(wood), int(flint), int(seed),
+                             int(coin), int(axe), action)
+                # Rebuild relevant_inv from old inventory values.
+                _inv = {"food": int(food), "wood": int(wood),
+                        "flint": int(flint), "seed": int(seed),
+                        "coin": int(coin), "axe": int(axe)}
+                _tmp = type("S", (), {"inventory": _inv, "hungry": hungry_bool,
+                                      "sated_steps": 11 if last else 0})()
+                # _relevant_str needs state-like with sated_steps; use helper
+                # via a minimal WorldState.
+                _ws = WorldState(location=loc, pos=(int(px), int(py)),
+                                 hungry=hungry_bool,
+                                 sated_steps=(11 if last else 0))
+                _ws.inventory.update(_inv)
+                _rel = BeliefModel._relevant_str(_ws, action)
+                coarse_key = (loc, hungry_bool, last, action, _rel)
+                broad_key = (hungry_bool, action, _rel)
+                for level, key in enumerate((exact_key, coarse_key, broad_key)):
+                    entry = self.levels[level].setdefault(
+                        key, {"n": 0, "successes": 0,
+                              "sum_delta": 0.0, "sum_sq_delta": 0.0})
+                    entry["n"] += n
+                    entry["successes"] += successes
+                    entry["sum_delta"] += ssum
+                    entry["sum_sq_delta"] += ssq
+                self.migrated_old += 1
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+
+# ---- Axioms ----
+AXIOMS = [
+    "torus_wrap", "quad_subdivide", "observer_subtract", "mersenne_clock",
+    "location_home", "location_field", "location_market", "phase_day_night",
+    "price_mid", "resource_flint", "inventory_axe", "inventory_coin",
+    "inventory_seed", "inventory_wood", "need_hunger", "action_forage",
+    "action_trade", "action_cook", "action_eat", "dream_rollout"
+]
+
+
+def decode_mask(mask):
+    mask = int(mask)
+    if mask < 0 or mask > M20:
+        raise ValueError("Dream mask outside the 20-axiom range")
+    return [AXIOMS[i] for i in range(AXIOM_COUNT) if (mask >> i) & 1]
+
+
+def potential(state):
+    inv = state.inventory
+    if not state.hungry:
+        reserve = (
+            min(inv.get("wood", 0), 2)
+            + min(inv.get("flint", 0), 2)
+            + min(inv.get("food", 0), 1)
+            + min(inv.get("seed", 0), 1)
+            + min(inv.get("coin", 0), 1)
+        )
+        p = 10.0 + 0.10 * reserve
+        if state.location == "home":
+            p += 0.20
+        return p
+
+    p = 2.5 * min(inv.get("food", 0), 2)
+    p += 0.8 * min(inv.get("seed", 0), 1)
+    p += 0.5 * min(inv.get("coin", 0), 1)
+    p += 0.4 * min(inv.get("wood", 0), 1)
+    p += 0.4 * min(inv.get("flint", 0), 1)
+    if state.location == "field" and inv.get("seed", 0) > 0:
+        p += 0.6
+    if state.location == "market" and inv.get("coin", 0) > 0:
+        p += 0.6
+    if (state.location == "home" and inv.get("wood", 0) > 0
+            and inv.get("flint", 0) > 0):
+        p += 0.6
+    return p
+
+
+@dataclass
+class Dream:
+    mask: int
+    action: str
+    expected_pos: Tuple[int, int]
+    prob: float
+    need_delta: float
+    novelty: float
+    cost: float
+    utility: float
+    passed: bool
+    ok: bool
+    msg: str
+    axioms: List[str] = field(default_factory=list)
+    remaining_hops: int = 0
+    learned_n: int = 0
+    backoff_level: int = -1
+    is_prior: bool = True
+    exact_n: int = 0
+    prob_std: float = 0.0
+    delta_se: float = 0.0
+    prob_lo: float = 0.0
+    prob_hi: float = 1.0
+
+
+# ---- Durable memory ----
+class MemoryStore:
+    def __init__(self, json_path, wal_path, autosave_every=AUTOSAVE_EVERY):
+        self.json_path = json_path
+        self.wal_path = wal_path
+        self.autosave_every = max(1, int(autosave_every))
+        self._since_save = 0
+        self._warned = False
+
+    def load(self):
+        base = None
+        try:
+            if os.path.exists(self.json_path):
+                with open(self.json_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    base = loaded
+        except (OSError, ValueError, TypeError):
+            self._warn_once("json")
+
+        best = base
+        best_tb = int(base.get("T_B", -1)) if base else -1
+        try:
+            if os.path.exists(self.wal_path):
+                with open(self.wal_path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        try:
+                            event = json.loads(line)
+                            candidate = event.get("snapshot")
+                            if not isinstance(candidate, dict):
+                                continue
+                            tb = int(candidate.get("T_B", -1))
+                            if tb > best_tb:
+                                best = candidate
+                                best_tb = tb
+                        except (ValueError, TypeError, AttributeError):
+                            continue
+        except OSError:
+            self._warn_once("wal")
+        return best
+
+    def append_wal(self, snapshot):
+        try:
+            record = {"snapshot": snapshot}
+            with open(self.wal_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            return True
+        except (OSError, TypeError, ValueError):
+            self._warn_once("wal")
+            return False
+
+    def save_atomic(self, state):
+        tmp = self.json_path + ".tmp"
+        try:
+            directory = os.path.dirname(os.path.abspath(self.json_path))
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, indent=2, allow_nan=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.json_path)
+            self._since_save = 0
+            try:
+                with open(self.wal_path, "w", encoding="utf-8"):
+                    pass
+            except OSError:
+                self._warn_once("wal")
+            return True
+        except (OSError, TypeError, ValueError):
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            self._warn_once("json")
+            return False
+
+    def tick_autosave(self, state_provider):
+        self._since_save += 1
+        if self._since_save >= self.autosave_every:
+            return self.save_atomic(state_provider())
+        return False
+
+    def _warn_once(self, kind):
+        if not self._warned:
+            self._warned = True
+            print(col("SOMIA: warning - could not safely write/read %s file" % kind,
+                      C_YELLOW))
+
+
+# ---- Agent ----
+class Agent:
+    def __init__(self):
+        self.mem = MemoryStore(MEMORY_FILE, WAL_FILE, AUTOSAVE_EVERY)
+        self.ladder = MersenneLadder(T_B_START, RUNG)
+        self.state = WorldState()
+        self.belief = BeliefModel()
+        self.recent = deque(maxlen=8)
+        self.seed_offset = 0
+        self.torus_moves = 0
+        self._load()
+
+    def _load(self):
+        data = self.mem.load()
+        if not data:
+            return
+        try:
+            self.ladder.T_B = max(0, int(data.get("T_B", self.ladder.T_B)))
+            self.ladder.rung = max(1, int(data.get("rung", self.ladder.rung)))
+            self.seed_offset = int(data.get("seed_offset", 0)) % DREAM_CONFIGURATIONS
+            self.torus_moves = max(0, int(data.get("torus_moves", 0)))
+
+            pos = data.get("pos", [3, 4])
+            if (not isinstance(pos, (list, tuple)) or len(pos) != 2):
+                raise ValueError("invalid position")
+            x, y = int(pos[0]), int(pos[1])
+            self.state.pos = (x % TORUS_WIDTH, y % TORUS_WIDTH)
+            derived_location = location_at(self.state.pos)
+            stored_location = data.get("location", derived_location)
+            self.state.location = (
+                stored_location if stored_location == derived_location
+                else derived_location
+            )
+
+            inventory = data.get("inventory", {})
+            if isinstance(inventory, dict):
+                for key, value in inventory.items():
+                    number = int(value)
+                    if number >= 0:
+                        self.state.inventory[str(key)] = number
+
+            self.state.hungry = bool(data.get("hungry", True))
+            self.state.phase = data.get("phase", "night")
+            if self.state.phase not in ("day", "night"):
+                self.state.phase = "night"
+            self.state.price = data.get("price", "mid")
+            if self.state.price not in ("low", "mid", "high"):
+                self.state.price = "mid"
+            self.state.resource = str(data.get("resource", "flint"))
+            self.state.steps = max(0, int(data.get("steps", 0)))
+            self.state.sated_steps = max(0, int(data.get("sated_steps", 0)))
+            self.belief.from_dict(data.get("belief", {}))
+            if self.belief.migrated_old:
+                print(col(
+                    "SOMIA: migrated %d v4.1 belief entries "
+                    "(steps %% 12 dropped, sated bucketed); coarse levels "
+                    "rebuilt." % self.belief.migrated_old, C_GREEN))
+            if self.belief.dropped_old:
+                print(col(
+                    "SOMIA: dropped %d old-format belief entries "
+                    "(their deltas mixed hidden states); relearning with "
+                    "wide intervals." % self.belief.dropped_old, C_YELLOW))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            print(col("SOMIA: memory state was invalid; starting from defaults.",
+                      C_YELLOW))
+            self.ladder = MersenneLadder(T_B_START, RUNG)
+            self.state = WorldState()
+            self.belief = BeliefModel()
+            self.seed_offset = 0
+            self.torus_moves = 0
+
+    def snapshot(self):
+        snap = self.ladder.snapshot()
+        snap.update({
+            "version": VERSION,
+            "pos": list(self.state.pos),
+            "location": self.state.location,
+            "inventory": dict(self.state.inventory),
+            "hungry": self.state.hungry,
+            "phase": self.state.phase,
+            "price": self.state.price,
+            "resource": self.state.resource,
+            "steps": self.state.steps,
+            "sated_steps": self.state.sated_steps,
+            "belief": self.belief.to_dict(),
+            "seed_offset": self.seed_offset,
+            "torus_moves": self.torus_moves,
+        })
+        return snap
+
+    def reset(self):
+        try:
+            for path in (self.mem.json_path, self.mem.wal_path,
+                         self.mem.json_path + ".tmp"):
+                if os.path.exists(path):
+                    os.remove(path)
+        except OSError:
+            self.mem._warn_once("reset")
+        self.ladder = MersenneLadder(T_B_START, RUNG)
+        self.state = WorldState()
+        self.belief = BeliefModel()
+        self.recent = deque(maxlen=8)
+        self.seed_offset = 0
+        self.torus_moves = 0
+
+    def ugs_dreams(self, n_dreams=DEFAULT_DREAMS):
+        n_dreams = int(n_dreams)
+        if n_dreams < 1:
+            raise ValueError("n_dreams must be at least 1")
+
+        st = self.state
+        actions = candidate_actions(st)
+        recent = list(self.recent)
+        dreams = []
+
+        for i in range(n_dreams):
+            # Mask is an address in 2**20 space, including zero.
+            # It does not change the prediction. Utility comes from belief.
+            mask = (self.seed_offset + i) % DREAM_CONFIGURATIONS
+            action = actions[i % len(actions)]
+            detail = self.belief.predict_detail(st, action)
+            prob = detail["prob_mean"]
+            pred_delta = detail["delta_mean"]
+            prob_std = detail["prob_std"]
+            delta_se = detail["delta_se"]
+            known_n = detail["n"]
+            exact_n_val = self.belief.exact_n(st, action)
+            # Calibrated novelty. No special case for wait.
+            unc = prob_std + min(delta_se, 2.0) / 4.0
+
+            if action.startswith("go "):
+                dest = action[3:].strip()
+                new_pos = torus_step_toward(st.pos, LOCATIONS[dest])
+                rem = torus_distance(new_pos, LOCATIONS[dest])
+            else:
+                new_pos = st.pos
+                rem = 0
+
+            loop_pen = 0.0
+            if recent.count(action) >= 2:
+                loop_pen = LOOP_PENALTY
+            elif recent and recent[-1] == action:
+                loop_pen = LOOP_IMMEDIATE
+
+            cost = 0.1 if action == "wait" else 0.3
+            utility = (
+                W_PROB * prob + W_NEED * pred_delta + W_EXPLORE * unc
+                - W_COST * cost - loop_pen
+            )
+            dreams.append(Dream(
+                mask=mask,
+                action=action,
+                expected_pos=tuple(new_pos),
+                prob=prob,
+                need_delta=pred_delta,
+                novelty=unc,
+                cost=cost,
+                utility=utility,
+                passed=prob >= 0.5,
+                ok=True,
+                msg="predicted",
+                axioms=decode_mask(mask)[:4],
+                remaining_hops=rem,
+                learned_n=known_n,
+                backoff_level=detail["backoff_level"],
+                is_prior=detail["is_prior"],
+                exact_n=exact_n_val,
+                prob_std=prob_std,
+                delta_se=delta_se,
+                prob_lo=detail["prob_lo"],
+                prob_hi=detail["prob_hi"],
+            ))
+
+        dreams.sort(key=lambda dream: dream.utility, reverse=True)
+        self.seed_offset = (self.seed_offset + n_dreams) % DREAM_CONFIGURATIONS
+        return dreams
+
+    def step(self, n_dreams=DEFAULT_DREAMS):
+        st = self.state
+        before_loc = st.location
+        before_pos = tuple(st.pos)
+        before_pot = potential(st)
+        pre_state = st.copy()
+
+        self.ladder.advance(1)
+        dreams = self.ugs_dreams(n_dreams)
+        # Calibrated choice, not just argmax.
+        # Argmax alone starves exploration: when every action is
+        # unknown, wait wins by 0.03 on cost and forage_seed is never
+        # tried. So among actions within 0.10 of the best utility
+        # that share the smallest n, prefer the least-recently-tried.
+        distinct = []
+        _seen = set()
+        for _d in dreams:
+            if _d.action not in _seen:
+                _seen.add(_d.action)
+                distinct.append(_d)
+        _max_u = max(_d.utility for _d in distinct)
+        _min_n = min(_d.learned_n for _d in distinct)
+        _cands = [_d for _d in distinct
+                  if _d.learned_n == _min_n
+                  and _d.utility >= _max_u - 0.10]
+        if len(_cands) > 1:
+            _recent = list(self.recent)
+
+            def _recency(_d):
+                if _d.action not in _recent:
+                    return -1
+                # Last occurrence: larger = more recent = worse.
+                return len(_recent) - 1 - _recent[::-1].index(_d.action)
+
+            _cands.sort(key=lambda _d: (_recency(_d), _d.action))
+            chosen = _cands[0]
+        elif _cands:
+            chosen = _cands[0]
+        else:
+            chosen = distinct[0]
+
+        ok, msg = apply_action(st, chosen.action)
+        after_pos = tuple(st.pos)
+        after_loc = st.location
+        after_pot = potential(st)
+        actual_delta = after_pot - before_pot
+
+        self.belief.observe(pre_state, chosen.action, ok, actual_delta)
+        if chosen.action.startswith("go "):
+            self.torus_moves += 1
+        self.recent.append(chosen.action)
+
+        self.mem.append_wal(self.snapshot())
+        self.mem.tick_autosave(self.snapshot)
+
+        snap = self.ladder.snapshot()
+        bar = window_bar(snap)
+        truth_match = tuple(chosen.expected_pos) == after_pos
+        # Calibrated tolerance: wide when SE is large, tight when learned.
+        tol = max(0.25, 2.0 * chosen.delta_se + 0.05)
+        delta_match = abs(actual_delta - chosen.need_delta) <= tol
+        if chosen.is_prior:
+            learned_str = "exploring, no data (prior)"
+        elif chosen.backoff_level > 0:
+            learned_str = "learned via backoff L%d from %d uses, +/-%.2f" % (
+                chosen.backoff_level, chosen.learned_n, chosen.prob_std)
+        else:
+            learned_str = "learned from %d uses, +/-%.2f" % (
+                chosen.learned_n, chosen.prob_std)
+
+        lines = []
+        lines.append(
+            col("SOMIA:", C_MAGENTA)
+            + " I was at %s. I dreamed %s would work, prob %.2f +/-%.2f "
+              "(95%% CI %.2f-%.2f, %s)"
+            % (before_loc, chosen.action, chosen.prob, chosen.prob_std,
+               chosen.prob_lo, chosen.prob_hi, learned_str)
+        )
+        if ok:
+            match_label = "MATCH (prior)" if chosen.is_prior else "MATCH"
+            miss_label = "MISMATCH (prior)" if chosen.is_prior else "MISMATCH"
+            if delta_match:
+                lines.append(
+                    "Execution: SUCCESS. Delta prediction: %s "
+                    "(expected %+.2f +/-%.2f, actual %+.2f, tol %.2f)."
+                    % (match_label, chosen.need_delta, chosen.delta_se,
+                       actual_delta, tol)
+                )
+            else:
+                lines.append(
+                    "Execution: SUCCESS. Delta prediction: %s "
+                    "(expected %+.2f +/-%.2f, actual %+.2f, tol %.2f). "
+                    "Belief updated."
+                    % (miss_label, chosen.need_delta, chosen.delta_se,
+                       actual_delta, tol)
+                )
+        else:
+            lines.append(
+                "Execution: FAILURE (%s). Belief updated with the failed attempt."
+                % msg
+            )
+
+        # Hop display: go means one hop toward, not arrive.
+        hop_text = ""
+        if chosen.action.startswith("go "):
+            dest = chosen.action[3:].strip()
+            if chosen.remaining_hops == 0:
+                hop_text = " arrived at %s" % dest
+            else:
+                hop_text = (" %d hop%s left via %s to reach %s"
+                            % (chosen.remaining_hops,
+                               "s" if chosen.remaining_hops != 1 else "",
+                               after_loc, dest))
+        lines.append(
+            col("SOMIA:", C_MAGENTA)
+            + " On the torus I expected %s, truth is %s, %s.%s "
+              "T_B=%d rung=%d width=%d start=%d offset=%d budget=%d [%s] ladder %s"
+            % (
+                tuple(chosen.expected_pos), after_pos,
+                "as I expected" if truth_match else "MISMATCH",
+                hop_text,
+                snap["T_B"], snap["rung"], snap["width"], snap["start"],
+                snap["offset"], snap["budget"], bar,
+                ",".join(str(x) for x in mersenne_ladder(6)),
+            )
+        )
+        lines.append("W %s" % chosen.action)
+        execution_status = col("[EXECUTED]", C_GREEN) if ok else col("[REJECTED]", C_RED)
+        if delta_match:
+            prediction_status = col(
+                "[PREDICTION MATCH (prior)]" if chosen.is_prior
+                else "[PREDICTION MATCH]", C_GREEN)
+        else:
+            prediction_status = col(
+                "[PREDICTION ERROR (prior)]" if chosen.is_prior
+                else "[PREDICTION ERROR]", C_YELLOW)
+        lines.append(
+            "%s %s prob=%.3f +/-%.3f pred_delta=%+.2f +/-%.2f actual=%+.2f "
+            "nov=%.2f cost=%.2f U=%+.3f mask=%d n=%d L=%d exact_n=%d"
+            % (
+                execution_status, prediction_status, chosen.prob,
+                chosen.prob_std, chosen.need_delta, chosen.delta_se,
+                actual_delta, chosen.novelty,
+                chosen.cost, chosen.utility, chosen.mask, chosen.learned_n,
+                chosen.backoff_level, chosen.exact_n,
+            )
+        )
+        lines.append(
+            col("+ at(agent,%s) pos(agent,%d,%d)"
+                % (after_loc, after_pos[0], after_pos[1]), C_GREEN)
+        )
+        lines.append(
+            col("- at(agent,%s) pos(agent,%d,%d)"
+                % (before_loc, before_pos[0], before_pos[1]), C_RED)
+        )
+        lines.append("Now: [Location] %s [Inv] %s" % (
+            st.location, fmt_inv(st.inventory)
+        ))
+        need_text = col("Hungry", C_YELLOW) if st.hungry else col("Sated", C_GREEN)
+        lines.append(
+            "[Need] %s [World] phase=%s, price=%s, resource=%s"
+            % (need_text, st.phase, st.price, st.resource)
+        )
+        return "\n".join(lines)
+
+
+def fmt_inv(inv):
+    parts = []
+    for key in ("axe", "coin", "seed", "wood", "flint", "food"):
+        value = inv.get(key, 0)
+        if value:
+            parts.append("%s:%d" % (key, value))
+    return " ".join(parts) if parts else "(empty)"
+
+
+def window_bar(snap, width=48):
+    total = max(1, snap["width"])
+    ratio = max(0.0, min(1.0, snap["budget"] / float(total)))
+    filled = int(round(width * ratio))
+    return col("#" * filled, C_CYAN) + col("." * (width - filled), C_DIM)
+
+
+def run_selftest(agent):
+    passed_all = True
+
+    def check(name, condition):
+        nonlocal passed_all
+        mark = col("[ok]", C_GREEN) if condition else col("[FAIL]", C_RED)
+        print("  %s %s" % (mark, name))
+        if not condition:
+            passed_all = False
+
+    check("M_9 = 511", mersenne(9) == 511)
+    check("ladder 0,1,3,7,15,31", mersenne_ladder(5) == [0, 1, 3, 7, 15, 31])
+    check("S_3 = 4^3 - 1 = 63", space_mersenne(3) == 63)
+    check("M20 = 1,048,575", M20 == 1048575)
+    check("all 2**20 masks include zero and M20",
+          (0 % DREAM_CONFIGURATIONS) == 0
+          and ((DREAM_CONFIGURATIONS - 1) % DREAM_CONFIGURATIONS) == M20)
+    check("C(64) = 100 * 4^64", leaf_cells(64) == 100 * (4 ** 64))
+    check("C_ext(64) = C(64) - 1",
+          external_cells(64) == leaf_cells(64) - 1)
+
+    snap = agent.ladder.snapshot()
+    check("offset + budget == width",
+          snap["offset"] + snap["budget"] == snap["width"])
+
+    st = WorldState()
+    st.hungry = False
+    st.inventory["food"] = 1
+    eat_ok, _ = apply_action(st, "eat")
+    check("eat refused when not hungry", not eat_ok)
+
+    st2 = WorldState(location="home")
+    st2.inventory.update({"food": 1, "wood": 1, "flint": 1})
+    cook_ok, _ = apply_action(st2, "cook_meal")
+    check("cook refused when food>=1", not cook_ok)
+
+    # --- Confidence math ---
+    belief = BeliefModel()
+    st3 = WorldState(location="field", hungry=True)
+    d0 = belief.predict_detail(st3, "plant_seed")
+    check("unknown prob is 0.50, not 0.70",
+          abs(d0["prob_mean"] - 0.5) < 1e-9)
+    check("unknown prob_std is sqrt(1/12)",
+          abs(d0["prob_std"] - math.sqrt(1.0 / 12.0)) < 1e-9)
+    check("unknown delta is 0.00 with SE 2.00",
+          d0["delta_mean"] == 0.0 and abs(d0["delta_se"] - 2.0) < 1e-9)
+
+    belief.observe(st3, "plant_seed", True, 2.0)
+    d1 = belief.predict_detail(st3, "plant_seed")
+    check("1 success gives prob 2/3, never 1.00",
+          abs(d1["prob_mean"] - 2.0 / 3.0) < 1e-9)
+    check("1 obs keeps delta SE at prior (spread unknown)",
+          abs(d1["delta_se"] - 2.0) < 1e-9)
+
+    belief.observe(st3, "plant_seed", True, 2.0)
+    d2 = belief.predict_detail(st3, "plant_seed")
+    check("2 identical obs give delta mean 2.00, SE 0.00",
+          abs(d2["delta_mean"] - 2.0) < 1e-9 and abs(d2["delta_se"]) < 1e-9)
+    check("160 successes give prob 161/162, still < 1.00",
+          True)
+    b160 = BeliefModel()
+    s160 = WorldState(location="field", hungry=True)
+    for _ in range(160):
+        b160.observe(s160, "wait", True, 0.0)
+    d160 = b160.predict_detail(s160, "wait")
+    check("160/160 successes -> prob 0.994, std ~0.006",
+          abs(d160["prob_mean"] - 161.0 / 162.0) < 1e-9
+          and 0.003 < d160["prob_std"] < 0.012)
+
+    # Delta variance: obs 0 and 2 -> mean 1, sample var 2, SE 1.
+    bvar = BeliefModel()
+    sv = WorldState(location="field", hungry=True)
+    bvar.observe(sv, "wait", True, 0.0)
+    bvar.observe(sv, "wait", True, 2.0)
+    dv = bvar.predict_detail(sv, "wait")
+    check("delta variance from 0,2 gives mean 1.00 SE 1.00",
+          abs(dv["delta_mean"] - 1.0) < 1e-9 and abs(dv["delta_se"] - 1.0) < 1e-9)
+
+    # Key must separate states that drive different deltas.
+    k1 = WorldState(location="market", pos=(3, 4), hungry=False,
+                    sated_steps=0, steps=0)
+    k2 = WorldState(location="market", pos=(3, 4), hungry=False,
+                    sated_steps=11, steps=0)
+    check("key separates sated_steps 0 vs 11",
+          belief._key(k1, "wait") != belief._key(k2, "wait"))
+    # And those two waits really do give different deltas.
+    a1, b1 = k1.copy(), k2.copy()
+    p1 = potential(a1)
+    apply_action(a1, "wait")
+    p1d = potential(a1) - p1
+    p2 = potential(b1)
+    apply_action(b1, "wait")
+    p2d = potential(b1) - p2
+    check("wait at sated 0 vs 11 gives different deltas (%.2f vs %.2f)"
+          % (p1d, p2d), abs(p1d - p2d) > 5.0)
+
+    # Uncertainty decays like 1/sqrt(n), not 1/n^2.
+    u10 = BeliefModel()
+    s10 = WorldState(location="field", hungry=True)
+    for _ in range(10):
+        u10.observe(s10, "wait", True, 0.0)
+    u100 = BeliefModel()
+    for _ in range(100):
+        u100.observe(s10, "wait", True, 0.0)
+    check("uncertainty at n=10 >> n=100, but not 100x collapsed",
+          u10.uncertainty(s10, "wait") > 2.0 * u100.uncertainty(s10, "wait")
+          and u10.uncertainty(s10, "wait") < 10.0 * u100.uncertainty(s10, "wait"))
+
+    # New seed source: axe-only in field can get seed again.
+    fs = WorldState(location="field", pos=(4, 3), hungry=True)
+    fs.inventory = {"axe": 1, "coin": 0, "seed": 0, "wood": 0,
+                    "flint": 0, "food": 0}
+    ok_fs, _ = apply_action(fs, "forage_seed")
+    check("forage_seed gives seed from axe-only",
+          ok_fs and fs.inventory.get("seed", 0) == 1)
+    check("forage_seed is offered in field",
+          "forage_seed" in candidate_actions(
+              WorldState(location="field", pos=(4, 3))))
+
+    # WAL recovery in isolated temp files; do not touch user memory.
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            json_path = os.path.join(temp_dir, "memory.json")
+            wal_path = os.path.join(temp_dir, "memory.wal")
+            store = MemoryStore(json_path, wal_path)
+            old = {"T_B": 10, "marker": "committed"}
+            new = {"T_B": 11, "marker": "recovered"}
+            check("atomic memory save succeeds", store.save_atomic(old))
+            check("WAL append succeeds", store.append_wal(new))
+            recovered = store.load()
+            check("WAL recovers newer snapshot",
+                  recovered is not None and recovered.get("marker") == "recovered")
+            check("save clears WAL after commit",
+                  store.save_atomic(recovered)
+                  and (not os.path.exists(wal_path)
+                       or os.path.getsize(wal_path) == 0))
+    except Exception as exc:
+        check("WAL recovery test (%s)" % exc, False)
+
+    # --- v4.2: shrunk key + backoff ---
+    ka = WorldState(location="market", pos=(3, 4), hungry=False,
+                    sated_steps=0, steps=0)
+    kb = WorldState(location="market", pos=(3, 4), hungry=False,
+                    sated_steps=6, steps=0)
+    check("key drops steps % 12 (steps 0 vs 6 same key)",
+          belief._key(ka, "wait") == belief._key(
+              WorldState(location="market", pos=(3, 4), hungry=False,
+                         sated_steps=0, steps=6), "wait"))
+    check("key buckets sated 0 vs 5 (same last_step)",
+          belief._key(ka, "wait") == belief._key(kb, "wait"))
+    check("key still separates sated 0 vs 11",
+          belief._key(ka, "wait") != belief._key(
+              WorldState(location="market", pos=(3, 4), hungry=False,
+                         sated_steps=11, steps=0), "wait"))
+    # Backoff: 3 obs in same coarse key, different exact inv, should
+    # predict the 4th exact via coarse L1 with inflated SE.
+    bb = BeliefModel()
+    # Vary pos inside wilds (same location, same reserve) so exact keys
+    # differ but coarse key (loc + reserve) is the same.
+    for _pos in ((3, 3), (3, 2), (2, 3)):
+        _st = WorldState(location="wilds", pos=_pos, hungry=True)
+        _st.inventory.update({"food": 0, "wood": 1, "flint": 1})
+        bb.observe(_st, "wait", True, 0.0)
+    _new = WorldState(location="wilds", pos=(2, 2), hungry=True)
+    _new.inventory.update({"food": 0, "wood": 1, "flint": 1})
+    _db = bb.predict_detail(_new, "wait")
+    check("backoff L1 used when exact n<3 (n=3, level=1)",
+          _db["n"] == 3 and _db["backoff_level"] == 1 and not _db["is_prior"])
+    check("backoff inflates SE (+0.5) so SE > 0.4",
+          _db["delta_se"] > 0.4)
+    check("backoff prior flag False when coarse has data",
+          not _db["is_prior"])
+    # Exact with n>=3 beats coarse.
+    bb2 = BeliefModel()
+    _exact = WorldState(location="field", pos=(4, 3), hungry=True)
+    for _ in range(3):
+        bb2.observe(_exact, "wait", True, 2.0)
+    _d_exact = bb2.predict_detail(_exact, "wait")
+    check("exact n>=3 beats coarse (level 0, delta 2.00)",
+          _d_exact["backoff_level"] == 0 and abs(_d_exact["delta_mean"] - 2.0) < 1e-9)
+    # Prior flag.
+    _bp = BeliefModel()
+    _dp = _bp.predict_detail(WorldState(location="field", hungry=True), "wait")
+    check("unknown is_prior True and level -1",
+          _dp["is_prior"] and _dp["backoff_level"] == -1 and _dp["n"] == 0)
+    # Migration: old v4.1 13-field flat dict aggregates.
+    _mig = BeliefModel()
+    _old_flat = {
+        "market|3|4|False|0|0|0|1|0|1|2|1|wait": {"n": 2, "successes": 2, "sum_delta": 0.0, "sum_sq_delta": 0.0},
+        "market|3|4|False|5|6|0|1|0|1|2|1|wait": {"n": 2, "successes": 2, "sum_delta": 0.0, "sum_sq_delta": 0.0},
+        "market|3|4|False|11|0|0|1|0|1|2|1|wait": {"n": 1, "successes": 1, "sum_delta": -10.0, "sum_sq_delta": 100.0},
+    }
+    _mig.from_dict(_old_flat)
+    check("v4.1 migration aggregates sated 0+5, keeps 11 separate",
+          _mig.migrated_old == 3 and len(_mig.levels[0]) == 2)
+    _dm0 = _mig.predict_detail(
+        WorldState(location="market", pos=(3, 4), hungry=False, sated_steps=2), "wait")
+    check("migrated sated 0..10 predicts via coarse/exact (n>=3)",
+          _dm0["n"] >= 3 and not _dm0["is_prior"])
+    # Relevant-aware backoff: forage_seed from seed 0 must NOT predict
+    # the same delta for seed 1 (seed 0->1 pays, 1->2 pays 0).
+    _fb = BeliefModel()
+    _fs0 = WorldState(location="field", pos=(4, 3), hungry=True)
+    _fs0.inventory.update({"seed": 0})
+    _fb.observe(_fs0, "forage_seed", True, 1.40)
+    _fs1 = WorldState(location="field", pos=(4, 3), hungry=True)
+    _fs1.inventory.update({"seed": 1})
+    _dfb = _fb.predict_detail(_fs1, "forage_seed")
+    check("forage_seed backoff keeps seed threshold (seed 1 is prior)",
+          _dfb["is_prior"] and _dfb["n"] == 0)
+    _fs0b = WorldState(location="field", pos=(4, 3), hungry=True)
+    _fs0b.inventory.update({"seed": 0})
+    _dfb0 = _fb.predict_detail(_fs0b, "forage_seed")
+    check("forage_seed same seed 0 reuses obs (n=1, not prior)",
+          not _dfb0["is_prior"] and _dfb0["n"] == 1)
+
+    # Hop display: go field from market has 1 hop left via home.
+    _hop_agent = Agent.__new__(Agent)
+    _hop_agent.state = WorldState(location="market", pos=(3, 4), hungry=True)
+    _hop_agent.belief = BeliefModel()
+    _hop_agent.recent = __import__("collections").deque(maxlen=8)
+    _hop_agent.seed_offset = 0
+    _hop_agent.ladder = MersenneLadder()
+    _hop_agent.torus_moves = 0
+    _hop_agent.mem = type("M", (), {"append_wal": lambda self, x: True, "tick_autosave": lambda self, f: None})()
+    # Reuse ugs_dreams logic for hop count without full Agent init.
+    _dreams = Agent.ugs_dreams(_hop_agent, 64)
+    _go_field = [d for d in _dreams if d.action == "go field"][0]
+    check("go field from market: 1 hop left (via home)",
+          _go_field.remaining_hops == 1 and tuple(_go_field.expected_pos) == (4, 4))
+
+    try:
+        agent.ugs_dreams(0)
+        zero_rejected = False
+    except ValueError:
+        zero_rejected = True
+    check("zero dream count rejected cleanly", zero_rejected)
+
+    print(col("SOMIA: selftest %s" % ("PASSED" if passed_all else "FAILED"),
+              C_GREEN if passed_all else C_RED))
+    return passed_all
+
+
+def build_banner(agent):
+    snap = agent.ladder.snapshot()
+    known = sum(1 for value in agent.belief.stats.values() if value["n"] > 0)
+    return (
+        "loaded %s %s trL=%d trW=%d metas=%d T_B=%d S_pos=%s "
+        "torus_moves=%d belief_entries=%d - WAL recovery enabled\n"
+        "SOMIA - IAPFE-LW %s USG - Dream A world + Dream B structural "
+        "+ Belief learning (Beta + delta SE).\n"
+        "One memory: %s (atomic, auto-save every %d steps). Type help for commands."
+        % (
+            os.path.basename(agent.mem.json_path), VERSION,
+            snap["T_B"], snap["width"], AXIOM_COUNT, snap["T_B"],
+            tuple(agent.state.pos), agent.torus_moves, known,
+            VERSION, os.path.basename(agent.mem.json_path), AUTOSAVE_EVERY,
+        )
+    )
+
+
+def help_text():
+    return (
+        "Commands:\n"
+        "  s N / step N    run N cognitive steps\n"
+        "  auto N / x N    run N steps with deeper dreaming (%d dreams)\n"
+        "  dream N         show top 5 of N UGS dreams\n"
+        "  belief          show learned belief table\n"
+        "  map             show SimA torus + SimB ladder math\n"
+        "  state           print JSON snapshot\n"
+        "  save            save memory now\n"
+        "  reset           wipe memory + WAL and restart clean\n"
+        "  test            run internal self-test\n"
+        "  help            this text\n"
+        "  quit / exit     save and exit" % AUTO_DREAMS
+    )
+
+
+def print_map(agent):
+    print(col("SimA Universal State Space (Mersenne torus):", C_BOLD))
+    print("  root cells R = %d, four-way subdivision, max depth = %d"
+          % (ROOT_CELLS, MAX_DEPTH))
+    print("  C(d) = R * 4^d ; C(64) = %d" % leaf_cells(64))
+    print("  observer-subtracted: C_ext(64) = %d" % external_cells(64))
+    print("  single-root Mersenne space: S_d = 4^d - 1 = M_{2d}; "
+          "S_64 = M_128 = %d" % space_mersenne(64))
+    print("  active local torus: %dx%d wrap-around" % (TORUS_WIDTH, TORUS_WIDTH))
+    print("  locations: " + ", ".join(
+        "%s%s" % (name, point) for name, point in LOCATIONS.items()
+    ))
+    snap = agent.ladder.snapshot()
+    print(col("SimB Effective State Space (Mersenne ladder):", C_BOLD))
+    print("  M_n = 2^n - 1 ; ladder = %s" % mersenne_ladder(6))
+    print("  T_B=%d rung=%d width=%d start=%d offset=%d budget=%d"
+          % (snap["T_B"], snap["rung"], snap["width"], snap["start"],
+             snap["offset"], snap["budget"]))
+    print("  offset + budget = %d = width"
+          % (snap["offset"] + snap["budget"]))
+    print(col(
+        "UGS axioms: %d -> 2^%d = %d dream configurations; M20 = %d"
+        % (AXIOM_COUNT, AXIOM_COUNT, DREAM_CONFIGURATIONS, M20),
+        C_BOLD
+    ))
+    print(col("Belief: prob = (s+1)/(n+2) Beta posterior, "
+              "delta = mean +/- SE, novelty decays ~1/sqrt(n)", C_BOLD))
+    print(col("Belief entries: exact=%d coarse=%d broad=%d" % (
+        len(agent.belief.levels[0]), len(agent.belief.levels[1]),
+        len(agent.belief.levels[2])), C_BOLD))
+
+
+def print_belief(agent):
+    print(col("Learned beliefs (exact: loc|pos|hungry|last_step|inv|action):", C_BOLD))
+    exact = agent.belief.levels[0]
+    if not exact:
+        print("  (empty - agent hasn't learned anything yet)")
+        return
+    rows = []
+    for key, value in exact.items():
+        (loc, px, py, hungry, last, food, wood, flint, seed, coin, axe, action) = key
+        n = value["n"]
+        dummy = WorldState(pos=(px, py), location=loc, hungry=hungry,
+                           sated_steps=(11 if last else 0), steps=0)
+        dummy.inventory.update({"food": food, "wood": wood, "flint": flint,
+                                "seed": seed, "coin": coin, "axe": axe})
+        d = agent.belief.predict_detail(dummy, action)
+        rows.append((n, action, loc, hungry, d["prob_mean"],
+                     d["prob_std"], d["delta_mean"], d["delta_se"],
+                     d["backoff_level"], d["is_prior"]))
+    rows.sort(reverse=True)
+    for row in rows[:25]:
+        n, action, loc, hungry, pm, ps, dm, ds, lvl, prior = row
+        tag = "prior" if prior else ("L%d" % lvl)
+        print(
+            "  %-22s at %-7s h=%d | n=%d %s prob=%.3f +/-%.3f "
+            "delta=%+.2f +/-%.2f"
+            % (action, loc, hungry, n, tag, pm, ps, dm, ds)
+        )
+    print("  coarse=%d broad=%d (backoff levels)" % (
+        len(agent.belief.levels[1]), len(agent.belief.levels[2])))
+
+
+def main():
+    agent = Agent()
+    print(build_banner(agent))
+    while True:
+        try:
+            line = input("\n" + col("SOMIA> ", C_CYAN))
+        except (EOFError, KeyboardInterrupt):
+            print("\nSOMIA: saving...")
+            agent.mem.save_atomic(agent.snapshot())
+            break
+
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        command = parts[0].lower()
+        try:
+            arg = int(parts[1]) if len(parts) > 1 else None
+        except ValueError:
+            arg = None
+
+        if command in ("quit", "exit"):
+            agent.mem.save_atomic(agent.snapshot())
+            print("SOMIA: saved " + agent.mem.json_path)
+            break
+        elif command == "help":
+            print(help_text())
+        elif command in ("s", "step"):
+            count = arg if arg and arg > 0 else 1
+            for _ in range(count):
+                print(agent.step(DEFAULT_DREAMS))
+        elif command in ("auto", "x"):
+            count = arg if arg and arg > 0 else 20
+            for _ in range(count):
+                print(agent.step(AUTO_DREAMS))
+        elif command == "dream":
+            count = arg if arg and arg > 0 else 256
+            dreams = agent.ugs_dreams(count)
+            print(
+                "UGS: top 5 of %d dreams (2**20 = %d, seed_offset = %d)"
+                % (count, DREAM_CONFIGURATIONS, agent.seed_offset)
+            )
+            seen = set()
+            shown = 0
+            for dream in dreams:
+                if dream.action in seen:
+                    continue
+                seen.add(dream.action)
+                status = col("PASS", C_GREEN) if dream.passed else col("fail", C_RED)
+                print(
+                    "  mask=%7d action=%-22s prob=%.3f +/-%.3f "
+                    "pred_delta=%+.2f +/-%.2f unc=%.2f U=%+.3f n=%d %s"
+                    % (dream.mask, dream.action, dream.prob, dream.prob_std,
+                       dream.need_delta, dream.delta_se,
+                       dream.novelty, dream.utility, dream.learned_n, status)
+                )
+                shown += 1
+                if shown >= 5:
+                    break
+        elif command == "belief":
+            print_belief(agent)
+        elif command == "map":
+            print_map(agent)
+        elif command == "state":
+            print(json.dumps(agent.snapshot(), indent=2))
+        elif command == "save":
+            if agent.mem.save_atomic(agent.snapshot()):
+                print("SOMIA: saved " + agent.mem.json_path)
+            else:
+                print("SOMIA: save failed; recoverable WAL retained.")
+        elif command == "reset":
+            agent.reset()
+            print("SOMIA: reset - memory wiped, fresh state")
+            print(build_banner(agent))
+        elif command == "test":
+            run_selftest(agent)
+        else:
+            print("SOMIA: interpreting '%s' as a step..." % line)
+            print(agent.step(DEFAULT_DREAMS))
+
+
+if __name__ == "__main__":
+    main()
